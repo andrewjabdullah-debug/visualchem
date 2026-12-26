@@ -1,0 +1,86 @@
+# visualchem
+
+Animate organic reaction mechanisms with a few lines of Python. Built on [Manim](https://www.manim.community).
+
+```python
+from visualchem import Reaction
+
+rxn = Reaction("[OH-]", "CBr", title="SN2 substitution", show_h="C1")
+rxn.arrow(from_="O1 lone pair", to="C1")
+rxn.arrow(from_="C1-Br1 bond", to="Br1")
+
+print(rxn.products)       # ['CO', '[Br-]']
+rxn.animate("sn2.mp4")
+```
+
+You write the reactants and the curved arrows. The library works out the products, charges and
+lone pairs, lays out the molecules, and animates the electrons.
+
+## Install
+
+You need Python 3.11 or newer. LaTeX is not needed.
+
+1. On Mac or Linux, install the drawing libraries Manim needs. Windows needs nothing extra.
+   - Mac: `brew install pkg-config cairo pango`
+   - Ubuntu or Debian: `sudo apt install build-essential python3-dev libcairo2-dev libpango1.0-dev`
+2. In this folder, run `pip install -e .`
+3. Try it: `python examples/sn2.py` saves `sn2.mp4`.
+
+If step 2 fails, see [Manim's install guide](https://docs.manim.community/en/stable/installation.html).
+
+## Make your own
+
+1. **Write the reactants as SMILES**, a short text form for molecules. Most drawing tools and
+   PubChem can give you the SMILES for a molecule.
+2. **Check the names** with `print(rxn.atoms)` and `print(rxn.bonds)`. Atoms are numbered per
+   element, in SMILES order: `C1`, `C2`, `O1`. Benzene rings are stored with fixed double bonds,
+   so look up which ones are double before you use them.
+3. **Add arrows.** Each one moves two electrons.
+
+   | From | To | Meaning |
+   | --- | --- | --- |
+   | `"O1 lone pair"` | `"C1"` | a lone pair forms a new bond |
+   | `"C1-Br1 bond"` | `"Br1"` | a bond breaks and its electrons go to one atom |
+   | `"C2=O2 bond"` | `"O2"` | a double bond opens; `=` checks that it really is double |
+   | `"O2 lone pair"` | `"C2-O2"` | a lone pair makes an existing bond a double bond |
+   | `"H1-C1 bond"` | `"C1-C2"` | a bond's electrons shift into the next bond |
+
+4. **Start a new step** with `rxn.step("Caption")`. Arrows in the same step happen together.
+
+To move a hydrogen, write it out in the SMILES, such as `[H]CC(C)Br`, so that it has a name.
+`show_h="C1"` draws every hydrogen on that carbon.
+
+| To do this | Use |
+| --- | --- |
+| Save a video or GIF | `rxn.animate("out.mp4", quality="high")` (`low`, `medium`, `high`, `4k`) |
+| Save a still with arrows | `rxn.image("out.png", step=1)` |
+| Use a white background | `theme="light"` |
+| Use organic line drawings | `carbons="lines"` (`"ends"` writes out CH₃ groups, `"all"` writes every carbon) |
+| Show every lone pair, or none | `lone_pairs="all"` or `"none"` |
+| Change the pace | `speed=1.5` |
+| Flip an arrow's curve | `rxn.arrow(..., bend="left")` or `"right"` |
+| Play it inside your own Manim scene | `rxn.play(self)` |
+| Save the reaction as plain data | `rxn.to_dict()`, and `Reaction.from_dict(data)` to load it |
+
+## What is chemistry and what is illustration
+
+- **Checked:** charge and electrons are conserved, and a step that gives an atom too many
+  electrons is refused with a reason.
+- **Illustrated:** the motion. Atoms glide between textbook drawings. No energies, speeds or real
+  3D paths are calculated.
+- **Up to you:** whether the reaction really happens. The library follows your arrows and does not
+  predict mechanisms.
+
+## Not supported yet
+
+- Stereochemistry from SMILES (`@`, `/`, `\`). It is left out with a warning. Wedges and dashes are
+  drawn only for a carbon with three hydrogens shown.
+- Tidy layouts for ring-forming reactions such as Diels-Alder. The chemistry works, but the
+  starting molecules are not lined up well.
+- Radicals and single-electron (fishhook) arrows.
+- Energy diagrams, reagents over an arrow, and 3D.
+
+## Development
+
+`pip install -e ".[dev]"`, then `pytest`. The chemistry is in `model.py`, atom positions in
+`layout.py`, and everything that uses Manim in `drawing.py`.
