@@ -209,3 +209,7 @@ reaction would really happen, how fast, or which of two possible products wins.
 
 `pip install -e ".[dev]"`, then `pytest`. The chemistry is in `model.py`, atom positions in
 `layout.py`, and everything that uses Manim in `drawing.py`.
+
+## License
+
+[MIT](LICENSE). Anyone may use, change and share this, as long as they keep the copyright notice.

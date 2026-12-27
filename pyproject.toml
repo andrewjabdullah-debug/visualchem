@@ -7,6 +7,7 @@ name = "visualchem"
 version = "0.6.1"
 description = "Animate organic reaction mechanisms with a few lines of Python, on top of Manim."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = ["manim>=0.19", "numpy", "rdkit>=2024.3"]
 
