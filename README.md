@@ -56,11 +56,37 @@ To move a hydrogen, write it out in the SMILES, such as `[H]CC(C)Br`, so that it
 | Save a still with arrows | `rxn.image("out.png", step=1)` |
 | Use a white background | `theme="light"` |
 | Use organic line drawings | `carbons="lines"` (`"ends"` writes out CH₃ groups, `"all"` writes every carbon) |
+| Label R, S, E and Z | `show_stereo=True` |
 | Show every lone pair, or none | `lone_pairs="all"` or `"none"` |
 | Change the pace | `speed=1.5` |
 | Flip an arrow's curve | `rxn.arrow(..., bend="left")` or `"right"` |
 | Play it inside your own Manim scene | `rxn.play(self)` |
 | Save the reaction as plain data | `rxn.to_dict()`, and `Reaction.from_dict(data)` to load it |
+
+## Stereochemistry
+
+Write it in the SMILES with `@`, `@@`, `/` and `\`, as PubChem does ("Isomeric SMILES"). Wedges and
+dashes are drawn for you, and the arrangement is followed through every step:
+
+- **SN2** inverts the carbon that is attacked.
+- **A group that migrates** with its electrons keeps its arrangement.
+- **E2** assumes H and the leaving group are on opposite sides (anti). If both carbons are
+  stereocenters, that decides E or Z.
+- **A carbon that goes flat**, as in SN1, loses its R or S. A new stereocenter is drawn without
+  wedges, because either arrangement can form.
+
+To show one particular product, choose it in the step that makes it:
+
+```python
+rxn.set_stereo("C3", "R")       # or "C2=C3" with "E" or "Z"
+```
+
+`print(rxn.stereo)` lists the labels before the first step and after each one. A small `r` or `s`
+is not a mistake: it marks a center that differs only in how two mirror-image arms are arranged, as
+in 1,4-disubstituted cyclohexanes. When neither the SMILES nor the arrows say whether a double bond
+is E or Z, it is drawn as E, with no label.
+
+`examples/sn2_inversion.py` and `examples/e2_stereo.py` show both cases.
 
 ## What is chemistry and what is illustration
 
@@ -73,8 +99,8 @@ To move a hydrogen, write it out in the SMILES, such as `[H]CC(C)Br`, so that it
 
 ## Not supported yet
 
-- Stereochemistry from SMILES (`@`, `/`, `\`). It is left out with a warning. Wedges and dashes are
-  drawn only for a carbon with three hydrogens shown.
+- Stereochemistry in concerted additions, such as Diels-Alder or epoxidation. Use `set_stereo`.
+- Chair cyclohexanes, Newman projections and Fischer projections.
 - Tidy layouts for ring-forming reactions such as Diels-Alder. The chemistry works, but the
   starting molecules are not lined up well.
 - Radicals and single-electron (fishhook) arrows.

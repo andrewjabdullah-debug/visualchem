@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import warnings
 from pathlib import Path
 from typing import Any
-
-from rdkit import Chem
 
 from . import layout
 from .model import (
@@ -49,16 +46,6 @@ class Reaction:
         self.result = result
         self._start = parse(self.reactants, self.show_h)
         self._steps = [Step()]
-        for text in self.reactants:
-            mol = Chem.MolFromSmiles(text)
-            if any(
-                e.specified == Chem.StereoSpecified.Specified
-                for e in Chem.FindPotentialStereo(mol)
-            ):
-                warnings.warn(
-                    f"{text}: stereochemistry is not drawn yet, so it will be left out.",
-                    stacklevel=2,
-                )
 
     # Describing the reaction
 
@@ -97,6 +84,17 @@ class Reaction:
             self._steps[-1].caption = caption
         return self
 
+    def set_stereo(self, place: str, label: str) -> Reaction:
+        """Choose the arrangement this step gives where the arrows leave it open.
+
+        place: a carbon ("C2") with "R" or "S", or a double bond ("C1=C2") with "E" or "Z".
+        """
+        where = read_place(self._start, place)
+        if label not in (("R", "S", "r", "s") if len(where) == 1 else ("E", "Z")):
+            raise ValueError("Use R or S for an atom, and E or Z for a double bond.")
+        self._steps[-1].stereo[tuple(sorted(where))] = label
+        return self
+
     # Looking at the outcome
 
     def _solve(self) -> tuple[list[State], list[Step]]:
@@ -120,12 +118,21 @@ class Reaction:
         """SMILES of everything present at the end."""
         return sorted(self.states[-1].smiles().split("."))
 
+    @property
+    def stereo(self) -> list[dict[str, str]]:
+        """R, S, E and Z labels before the first step and after each one."""
+        return [
+            {"=".join(self.atoms[a] for a in place): label for place, label in s.stereo().items()}
+            for s in self.states
+        ]
+
     def positions(self) -> list[layout.Positions]:
         """Atom positions for each state, in bond lengths."""
         states, steps = self._solve()
+        story = layout.Story.of(states)
         found: list[layout.Positions] = []
         for state, step in zip(states, [*steps, None]):
-            found.append(layout.place(state, step, found[-1] if found else None))
+            found.append(layout.place(state, step, found[-1] if found else None, story))
         return found
 
     # Showing it
@@ -161,6 +168,7 @@ class Reaction:
     def to_dict(self) -> dict[str, Any]:
         """Everything needed to redraw the reaction, as plain JSON-ready data."""
         states, steps = self._solve()
+        story = layout.Story.of(states)
 
         def name(place: tuple[int, ...]) -> str:
             return "-".join(self.atoms[a] for a in place)
@@ -182,6 +190,7 @@ class Reaction:
                         {"from": source(a), "to": name(a.target), "bend": a.bend}
                         for a in step.arrows
                     ],
+                    "stereo": {name(place): label for place, label in step.stereo.items()},
                 }
                 for step in steps
             ],
@@ -194,12 +203,23 @@ class Reaction:
                             "hydrogens": atom.hydrogens,
                             "charge": state.charges[i],
                             "lone_pairs": len(state.pairs_on(i)),
+                            "stereo": state.stereo().get((i,)),
                             "position": [round(float(v), 3) + 0.0 for v in where[i]],
                         }
                         for i, atom in enumerate(state.atoms)
                     ],
                     "bonds": [
-                        {"atoms": name(key), "order": order} for key, order in state.bonds.items()
+                        {
+                            "atoms": name(key),
+                            "order": order,
+                            "stereo": state.stereo().get(key),
+                        }
+                        for key, order in state.bonds.items()
+                    ],
+                    # +1 is a wedge towards the viewer and -1 a dash away, widening from -> to.
+                    "wedges": [
+                        {"from": self.atoms[a], "to": self.atoms[b], "towards": way}
+                        for (a, b), way in layout.wedges(state, where, story).items()
                     ],
                 }
                 for state, where in zip(states, self.positions())
@@ -221,4 +241,6 @@ class Reaction:
             rxn.step(step.get("caption"))
             for arrow in step["arrows"]:
                 rxn.arrow(arrow["from"], arrow["to"], arrow.get("bend"))
+            for place, label in step.get("stereo", {}).items():
+                rxn.set_stereo(place, label)
         return rxn

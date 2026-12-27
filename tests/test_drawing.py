@@ -59,7 +59,8 @@ def test_old_frames_do_not_linger(rxn, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("carbons", "written"), [("lines", set()), ("ends", {"C1", "C4"}), ("all", {"C1", "C2", "C3", "C4"})]
+    ("carbons", "written"),
+    [("lines", set()), ("ends", {"C1", "C4"}), ("all", {"C1", "C2", "C3", "C4"})],
 )
 def test_carbon_styles(carbons, written):
     drawing = Mechanism(Reaction("CCCC"), carbons=carbons)

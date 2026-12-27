@@ -100,8 +100,3 @@ def test_aromatic_attack_keeps_the_ring():
     rxn.arrow(double, "C1-N1")
     rxn.arrow("N1=O1", "O1")
     assert rxn.products == ["O=[N+]([O-])C1C=CC=C[CH+]1"]
-
-
-def test_stereochemistry_warns():
-    with pytest.warns(UserWarning, match="stereochemistry"):
-        Reaction("C[C@H](Br)CC")

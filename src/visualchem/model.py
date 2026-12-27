@@ -8,7 +8,9 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
+import numpy as np
 from rdkit import Chem
+from rdkit.Chem import rdCIPLabeler, rdDepictor
 
 
 class ChemistryError(ValueError):
@@ -26,6 +28,20 @@ def bond_key(a: int, b: int) -> tuple[int, int]:
     return (a, b) if a < b else (b, a)
 
 
+UNDRAWN = -1  # stands for a hydrogen or lone pair that is not an atom of its own
+
+
+def same_handed(a: tuple[int, ...], b: tuple[int, ...]) -> bool:
+    """Whether two orderings of the same neighbours describe the same handedness."""
+    order = [a.index(n) for n in b]
+    swaps = sum(order[i] > order[j] for i in range(4) for j in range(i + 1, 4))
+    return swaps % 2 == 0
+
+
+def mirror(handed: tuple[int, ...]) -> tuple[int, ...]:
+    return (*handed[:2], handed[3], handed[2])
+
+
 @dataclass(frozen=True)
 class State:
     """Every atom in the reaction at one moment."""
@@ -34,6 +50,10 @@ class State:
     charges: tuple[int, ...]
     bonds: dict[tuple[int, int], int]  # (atom, atom) -> order
     lone_pairs: dict[int, int]  # pair id -> atom that owns it
+    # Stereocentre -> its four neighbours. Seen from the first, the rest run anticlockwise.
+    handed: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    # Double bond -> (neighbour of its first atom, neighbour of its second, same side?)
+    sides: dict[tuple[int, int], tuple[int, int, bool]] = field(default_factory=dict)
 
     def neighbours(self, atom: int) -> list[int]:
         return [b if a == atom else a for a, b in self.bonds if atom in (a, b)]
@@ -78,11 +98,52 @@ class State:
         for (a, b), order in self.bonds.items():
             if a in index and b in index:
                 mol.AddBond(index[a], index[b], kinds[order])
+        for centre, wanted in self.handed.items():
+            if centre in index:
+                rd = mol.GetAtomWithIdx(index[centre])
+                around = [subset[b.GetOtherAtomIdx(index[centre])] for b in rd.GetBonds()]
+                # RDKit puts whatever is missing last.
+                around += [n for n in wanted if n not in around]
+                rd.SetChiralTag(
+                    Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+                    if same_handed(wanted, tuple(around))
+                    else Chem.ChiralType.CHI_TETRAHEDRAL_CW
+                )
+        for (a, b), (near_a, near_b, together) in self.sides.items():
+            if a in index and b in index:
+                bond = mol.GetBondBetweenAtoms(index[a], index[b])
+                ends = (index[near_a], index[near_b])
+                bond.SetStereoAtoms(*(ends if bond.GetBeginAtomIdx() == index[a] else ends[::-1]))
+                bond.SetStereo(
+                    Chem.BondStereo.STEREOCIS if together else Chem.BondStereo.STEREOTRANS
+                )
         return mol.GetMol()
+
+    def stereo(self) -> dict[tuple[int, ...], str]:
+        """R or S for each stereocentre, and E or Z for each double bond that has one."""
+        mol = self.to_mol()
+        Chem.SanitizeMol(mol)
+        rdCIPLabeler.AssignCIPLabels(mol)
+        found = {}
+        for atom in mol.GetAtoms():
+            if atom.GetIdx() in self.handed and atom.HasProp("_CIPCode"):
+                found[(atom.GetIdx(),)] = atom.GetProp("_CIPCode")
+        for bond in mol.GetBonds():
+            key = bond_key(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
+            if key in self.sides and bond.HasProp("_CIPCode"):
+                found[key] = bond.GetProp("_CIPCode")
+        return found
 
     def smiles(self) -> str:
         """Canonical SMILES, with hydrogens folded back in."""
-        mol = Chem.RemoveHs(self.to_mol())
+        mol = self.to_mol()
+        Chem.SanitizeMol(mol)
+        if self.sides:
+            # RDKit writes E and Z from bond directions, which it reads off a drawing.
+            rdDepictor.Compute2DCoords(mol)
+            Chem.SetDoubleBondNeighborDirections(mol, mol.GetConformer())
+            Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+        mol = Chem.RemoveHs(mol)
         return Chem.CanonSmiles(Chem.MolToSmiles(mol))
 
 
@@ -121,6 +182,7 @@ class Arrow:
 class Step:
     arrows: list[Arrow] = field(default_factory=list)
     caption: str | None = None
+    stereo: dict[tuple[int, ...], str] = field(default_factory=dict)  # chosen by the author
 
 
 # Electrons an atom may have around it. Anything not listed can go up to 12.
@@ -131,17 +193,12 @@ def parse(smiles: list[str], show_h: list[str] | str | None = None) -> State:
     """Read reactant SMILES into a starting state."""
     params = Chem.SmilesParserParams()
     params.removeHs = False
-    combined = None
     for text in smiles:
-        mol = Chem.MolFromSmiles(text, params)
-        if mol is None:
+        if Chem.MolFromSmiles(text, params) is None:
             raise ChemistryError(f"Could not read the SMILES {text!r}.")
-        combined = mol if combined is None else Chem.CombineMols(combined, mol)
-    if combined is None:
+    if not smiles:
         raise ChemistryError("Give at least one reactant as SMILES.")
-
-    combined = Chem.Mol(combined)
-    Chem.SanitizeMol(combined)
+    combined = Chem.MolFromSmiles(".".join(smiles), params)
     if show_h:
         wanted = [show_h] if isinstance(show_h, str) else list(show_h)
         names = _names(combined)
@@ -169,7 +226,26 @@ def parse(smiles: list[str], show_h: list[str] | str | None = None) -> State:
         bond_key(b.GetBeginAtomIdx(), b.GetEndAtomIdx()): int(b.GetBondTypeAsDouble())
         for b in combined.GetBonds()
     }
-    return State(tuple(atoms), tuple(charges), bonds, lone_pairs)
+    handed, sides = {}, {}
+    turns = {
+        Chem.ChiralType.CHI_TETRAHEDRAL_CCW: lambda n: n,
+        Chem.ChiralType.CHI_TETRAHEDRAL_CW: mirror,
+    }
+    for rd in combined.GetAtoms():
+        if rd.GetChiralTag() in turns:
+            around = [b.GetOtherAtomIdx(rd.GetIdx()) for b in rd.GetBonds()]
+            around += [UNDRAWN] * (4 - len(around))
+            handed[rd.GetIdx()] = turns[rd.GetChiralTag()](tuple(around))
+    cis = (Chem.BondStereo.STEREOZ, Chem.BondStereo.STEREOCIS)
+    trans = (Chem.BondStereo.STEREOE, Chem.BondStereo.STEREOTRANS)
+    for b in combined.GetBonds():
+        if b.GetStereo() in (*cis, *trans):
+            key = bond_key(b.GetBeginAtomIdx(), b.GetEndAtomIdx())
+            ends = tuple(b.GetStereoAtoms())
+            if key[0] != b.GetBeginAtomIdx():
+                ends = ends[::-1]
+            sides[key] = (*ends, b.GetStereo() in cis)
+    return State(tuple(atoms), tuple(charges), bonds, lone_pairs, handed, sides)
 
 
 def _names(mol: Chem.Mol) -> list[str]:
@@ -294,7 +370,135 @@ def apply_step(state: State, step: Step) -> tuple[State, Step]:
     bonds = {key: order for key, order in bonds.items() if order}
     after = State(state.atoms, tuple(charges), bonds, lone_pairs)
     _check(after)
-    return after, Step(done, step.caption)
+    after = replace(
+        after, handed=_carry_handedness(state, after, done), sides=_carry_sides(state, after)
+    )
+    after = _choose_stereo(after, step.stereo)
+    return after, Step(done, step.caption, step.stereo)
+
+
+def _orders(state: State, atom: int) -> dict[int, int]:
+    """Neighbour -> bond order."""
+    return {n: state.bonds[bond_key(atom, n)] for n in state.neighbours(atom)}
+
+
+def _carry_handedness(
+    before: State, after: State, arrows: list[Arrow]
+) -> dict[int, tuple[int, ...]]:
+    kept = {}
+    for centre, around in before.handed.items():
+        old, new = _orders(before, centre), _orders(after, centre)
+        if old == new:
+            kept[centre] = around
+            continue
+        lost, gained = [n for n in old if n not in new], [n for n in new if n not in old]
+        others_same = all(old[n] == new[n] for n in old if n in new)
+        if len(lost) != 1 or len(gained) != 1 or not others_same:
+            continue  # it became flat, or lost a group, so the arrangement is gone
+        swapped = tuple(gained[0] if n == lost[0] else n for n in around)
+        # A group that shifts with its bonding electrons keeps its arrangement.
+        # Otherwise the new bond forms behind the one that breaks, which inverts it.
+        migrates = any(
+            len(a.source) == 2 and a.new_bond() == (centre, gained[0]) and lost[0] in a.source
+            for a in arrows
+        )
+        kept[centre] = swapped if migrates else mirror(swapped)
+    return kept
+
+
+def _carry_sides(before: State, after: State) -> dict[tuple[int, int], tuple[int, int, bool]]:
+    kept = {}
+    for key, order in after.bonds.items():
+        if order != 2:
+            continue
+        a, b = key
+        if before.bonds.get(key) == 2:
+            unchanged = all(set(before.neighbours(x)) == set(after.neighbours(x)) for x in key)
+            if key in before.sides and unchanged:
+                kept[key] = before.sides[key]
+            continue
+        if a not in before.handed or b not in before.handed:
+            continue
+        lost = [set(before.neighbours(x)) - set(after.neighbours(x)) for x in key]
+        if len(lost[0]) != 1 or len(lost[1]) != 1:
+            continue
+        # Both leaving groups are lost at once, so they were on opposite sides (anti).
+        high_a = _above(before.handed[a], b, lost[0].pop(), up=1.0, facing=1.0)
+        high_b = _above(before.handed[b], a, lost[1].pop(), up=-1.0, facing=-1.0)
+        near_a = next(n for n in after.neighbours(a) if n != b)
+        near_b = next(n for n in after.neighbours(b) if n != a)
+        kept[key] = (near_a, near_b, (near_a == high_a) == (near_b == high_b))
+    return kept
+
+
+def _above(around: tuple[int, ...], partner: int, leaving: int, up: float, facing: float) -> int:
+    """Look along a bond with the leaving group pointing ``up``: who is on the viewer's side?"""
+    spots = {
+        partner: (facing, 0.0, 0.0),
+        leaving: (-facing / 3, up, 0.0),
+    }
+    one, two = (n for n in around if n not in spots)
+    spots[one] = (-facing / 3, -up / 2, 0.8)
+    spots[two] = (-facing / 3, -up / 2, -0.8)
+    return one if anticlockwise([spots[n] for n in around]) else two
+
+
+def anticlockwise(points: list) -> bool:
+    """Whether, seen from the first point, the other three run anticlockwise."""
+    first, *rest = (np.asarray(p, dtype=float) for p in points)
+    return bool(np.linalg.det([p - first for p in rest]) < 0)
+
+
+def _choose_stereo(state: State, wanted: dict[tuple[int, ...], str]) -> State:
+    for place, label in wanted.items():
+        name = "-".join(state.atoms[a].name for a in place)
+        fixed = state.stereo().get(place)
+        if fixed == label:
+            continue
+        if fixed:
+            raise ChemistryError(
+                f"The arrows already make {name} {fixed}, so it cannot be {label}."
+            )
+        options = []
+        if len(place) == 1:
+            around = state.neighbours(place[0])
+            if len(around) + min(state.atoms[place[0]].hydrogens, 1) == 4:
+                around = tuple([*around, UNDRAWN][:4])
+                options = [
+                    replace(state, handed={**state.handed, place[0]: n})
+                    for n in (around, mirror(around))
+                ]
+        elif state.bonds.get(place) == 2:
+            options = [
+                replace(state, sides={**state.sides, place: (*ends, together)})
+                for together in (True, False)
+                for ends in [_ends(state, place)]
+                if ends
+            ]
+        match = next((o for o in options if o.stereo().get(place) == label), None)
+        if match is None:
+            raise ChemistryError(f"{name} is not a place that can be {label} after this step.")
+        state = match
+    return state
+
+
+def _ends(state: State, key: tuple[int, int]) -> tuple[int, int] | None:
+    found = [[n for n in state.neighbours(x) if x != n and n not in key] for x in key]
+    return (found[0][0], found[1][0]) if all(found) else None
+
+
+def with_likely_sides(state: State) -> State:
+    """``state`` with E chosen for double bonds whose arrangement was never said."""
+    for key, order in state.bonds.items():
+        ends = _ends(state, key)
+        if order != 2 or key in state.sides or not ends:
+            continue
+        for together in (False, True):
+            trial = replace(state, sides={**state.sides, key: (*ends, together)})
+            if trial.stereo().get(key) == "E":
+                state = trial
+                break
+    return state
 
 
 def _check(state: State) -> None:

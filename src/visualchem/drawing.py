@@ -13,9 +13,9 @@ from pathlib import Path
 import manimpango
 import numpy as np
 from manim import (
-    Animation,
     DOWN,
     UP,
+    Animation,
     Circle,
     Dot,
     FadeIn,
@@ -43,6 +43,7 @@ class Theme:
     quiet: str
     arrow: str
     pair: str
+    stereo: str
     atoms: dict[str, str]
 
 
@@ -53,6 +54,7 @@ THEMES = {
         quiet="#AEB7C6",
         arrow="#FFD24A",
         pair="#8FD3FF",
+        stereo="#D0A8FF",
         atoms={
             "O": "#FF6B63", "N": "#7AA2FF", "F": "#7EE0A3", "Cl": "#6FDB7C", "Br": "#F0915A",
             "I": "#C58BFF", "S": "#FFE066", "P": "#FFB057", "B": "#FFB3A7",
@@ -64,6 +66,7 @@ THEMES = {
         quiet="#5A6372",
         arrow="#C2185B",
         pair="#1769C2",
+        stereo="#7A3FC0",
         atoms={
             "O": "#D32F2F", "N": "#2F54D3", "F": "#1C8C4A", "Cl": "#1C8C3A", "Br": "#A8481A",
             "I": "#7B2FBF", "S": "#927200", "P": "#C26100", "B": "#B4574A",
@@ -97,6 +100,7 @@ class _Dressing:
     h_side: dict[int, np.ndarray]
     pair_angle: dict[int, float]
     charge_angle: dict[int, float]
+    label_at: dict[tuple[int, ...], np.ndarray]  # stereo label -> offset from its place
 
 
 class _Redraw(Animation):
@@ -127,6 +131,7 @@ class Mechanism:
         font: str | None = None,
         speed: float = 1.0,
         carbons: str = "ends",
+        show_stereo: bool = False,
     ) -> None:
         """
         carbons:    "lines" for organic line drawings, with carbons as bare corners and ends,
@@ -135,6 +140,7 @@ class Mechanism:
         lone_pairs: "reacting" shows them on atoms the arrows touch, "all" on every atom,
                     "none" hides them.
         speed:      2 plays twice as fast.
+        show_stereo: write (R) or (S) beside stereocentres and (E) or (Z) beside double bonds.
         """
         if lone_pairs not in ("reacting", "all", "none"):
             raise ValueError("lone_pairs must be 'reacting', 'all' or 'none'.")
@@ -148,6 +154,11 @@ class Mechanism:
         self.title, self.result = reaction.title, reaction.result
         self.states, self.steps = reaction._solve()
         self.positions = reaction.positions()
+        story = layout.Story.of(self.states)
+        self.wedges = [
+            layout.wedges(state, where, story) for state, where in zip(self.states, self.positions)
+        ]
+        self.stereo = [state.stereo() if show_stereo else {} for state in self.states]
 
         touched = {a for s in self.steps for w in s.arrows for a in (*w.source, *w.target)}
         everyone = set(range(len(self.states[0].atoms)))
@@ -155,8 +166,10 @@ class Mechanism:
         self.carbons = carbons
         self.labelled = {i for i in everyone if self._needs_label(i)}
         self.dressing = [
-            self._dress(state, step, where)
-            for state, step, where in zip(self.states, [*self.steps, None], self.positions)
+            self._dress(state, step, where, labels)
+            for state, step, where, labels in zip(
+                self.states, [*self.steps, None], self.positions, self.stereo
+            )
         ]
         self._settle_pairs()
         spans = [w[:, :2].max(axis=0) - w[:, :2].min(axis=0) + 1.2 for w in self.positions]
@@ -205,9 +218,9 @@ class Mechanism:
 
     # Arranging hydrogens, lone pairs and charges around each atom
 
-    def _dress(self, state: State, step: Step | None, where: np.ndarray) -> _Dressing:
+    def _dress(self, state: State, step: Step | None, where: np.ndarray, labels: dict) -> _Dressing:
         xy = where[:, :2]
-        out = _Dressing({}, {}, {})
+        out = _Dressing({}, {}, {}, {})
         aims: dict[int, tuple[int, float]] = {}  # pair -> (atom, direction)
         for arrow in step.arrows if step else []:
             if len(arrow.source) == 1 and arrow.pair is not None:
@@ -222,8 +235,10 @@ class Mechanism:
                 busy = [*taken, *aimed.values()]
                 side = max(
                     sides,
-                    key=lambda s: min(min((gap(s, b) for b in busy), default=math.pi), 1.6)
-                    - (0.01 if abs(math.cos(s)) > 0.5 else 0.3) * sides.index(s),
+                    key=lambda s: (
+                        min(min((gap(s, b) for b in busy), default=math.pi), 1.6)
+                        - (0.01 if abs(math.cos(s)) > 0.5 else 0.3) * sides.index(s)
+                    ),
                 )
                 out.h_side[i] = unit(side)
                 taken.append(side)
@@ -244,10 +259,43 @@ class Mechanism:
                         taken.append(angle)
             out.charge_angle[i] = max(  # top right if there is room
                 layout.DIRECTIONS,
-                key=lambda c: min(min((gap(c, t) for t in taken), default=math.pi), 0.7)
-                - 0.02 * gap(c, math.pi / 4),
+                key=lambda c: (
+                    min(min((gap(c, t) for t in taken), default=math.pi), 0.7)
+                    - 0.02 * gap(c, math.pi / 4)
+                ),
             )
+            if state.charges[i]:
+                taken.append(out.charge_angle[i])
+            if (i,) in labels:
+                out.label_at[(i,)] = self._label_spot(xy, xy[i], taken, i in self.labelled)
+        for a, b in (place for place in labels if len(place) == 2):
+            along = angle_of(xy[b] - xy[a])
+            side = self._crowded_side(a, b, state, where)
+            out.label_at[(a, b)] = 0.36 * unit(along - side * math.pi / 2)
         return out
+
+    def _label_spot(
+        self, xy: np.ndarray, centre: np.ndarray, taken: list[float], beside_letter: bool
+    ) -> np.ndarray:
+        """Room for a label near an atom, clear of its bonds and of other atoms."""
+
+        def room(spot: np.ndarray) -> float:
+            others = np.linalg.norm(xy - centre - spot, axis=1)
+            return float(np.sort(others)[1]) if len(others) > 1 else 1.0
+
+        spots = [
+            r * unit(d)
+            for d in layout.DIRECTIONS
+            for r in ((0.52,) if beside_letter else (0.40, 0.5))
+        ]
+        return max(
+            spots,
+            key=lambda s: (
+                min(min((gap(angle_of(s), t) for t in taken), default=1.0), 1.0)
+                + min(room(s), 0.6)
+                - 0.3 * float(np.linalg.norm(s))
+            ),
+        )
 
     # Small pieces
 
@@ -289,8 +337,19 @@ class Mechanism:
 
     # Bonds
 
-    def _bond(self, a: int, b: int, where: np.ndarray, order: float, crowd: float) -> VGroup:
-        """``order`` may be fractional while a bond forms or breaks."""
+    def _bond(
+        self,
+        a: int,
+        b: int,
+        where: np.ndarray,
+        order: float,
+        crowd: float,
+        wedge: tuple[int, float] | None = None,
+    ) -> VGroup:
+        """``order`` may be fractional while a bond forms or breaks.
+
+        ``wedge`` is (atom at the wide end, how far it points at the viewer from -1 to 1).
+        """
         pa, pb = where[a, :2], where[b, :2]
         length = float(np.linalg.norm(pb - pa))
         group = VGroup()
@@ -311,11 +370,14 @@ class Mechanism:
                 self._at(p), self._at(q), stroke_width=width, color=self.theme.ink
             ).set_opacity(opacity)
 
-        depth = where[b, 2] - where[a, 2]
-        if abs(depth) > 0.1 and order > 0.99:
-            # The atom off the page is the hydrogen; the wedge widens towards it.
-            tip, wide = (start, end) if abs(where[b, 2]) > abs(where[a, 2]) else (end, start)
-            near = where[b, 2] + where[a, 2] > 0
+        if wedge is None:
+            # A hydrogen of a CH3 centre that sits off the page.
+            off_page = b if abs(where[b, 2]) > abs(where[a, 2]) else a
+            wedge = off_page, where[off_page, 2]
+        broad, depth = wedge
+        if abs(depth) > 0.1 and 0.99 < order < 1.01:
+            tip, wide = (start, end) if broad == b else (end, start)
+            near = depth > 0
             half = 0.10 * min(abs(depth), 1.0) + 0.02
             if near:
                 corners = [tip, wide + normal * half, wide - normal * half]
@@ -384,8 +446,10 @@ class Mechanism:
         for key in sorted({*now.bonds, *then.bonds} if t else now.bonds):
             before, after = now.bonds.get(key, 0), then.bonds.get(key, 0)
             order = before + (after - before) * flow if t else before
+            wedge = self._wedge(key, index, t)
             richer, at = (now, start) if before >= after else (then, finish)
-            group.add(self._bond(*key, where, order, self._crowded_side(*key, richer, at)))
+            crowd = self._crowded_side(*key, richer, at)
+            group.add(self._bond(*key, where, order, crowd, wedge))
 
         for i, atom in enumerate(now.atoms):
             if i not in self.labelled:
@@ -419,7 +483,42 @@ class Mechanism:
             for value, opacity in shown:
                 if value and opacity > 0.01:
                     group.add(self._charge(value, where[i, :2] + reach * unit(angle), opacity))
+        self._add_labels(group, index, where, t)
         return group
+
+    def _wedge(self, key: tuple[int, int], index: int, t: float) -> tuple[int, float] | None:
+        old, new = self.wedges[index], self.wedges[min(index + 1, len(self.wedges) - 1)]
+        for ends in (key, key[::-1]):
+            if ends in old or (t and ends in new):
+                start = old.get(ends, 0)
+                return ends[1], start + (new.get(ends, 0) - start) * smooth(t) if t else start
+        return None
+
+    def _add_labels(self, group: VGroup, index: int, where: np.ndarray, t: float) -> None:
+        after = min(index + 1, len(self.states) - 1)
+        old, new = self.stereo[index], self.stereo[after] if t else self.stereo[index]
+        for place in {**old, **new}:
+            a = self.dressing[index].label_at.get(place)
+            b = self.dressing[after].label_at.get(place) if t else a
+            if old.get(place) == new.get(place):
+                shown = [(old[place], 1.0)]
+                spot = a * (1 - smooth(t)) + b * smooth(t)
+                if np.linalg.norm(spot) < 0.3:  # swing around the atom, not across it
+                    spot = 0.4 * unit(angle_of(spot) if np.linalg.norm(spot) > 0.02 else 1.5)
+                spots = [spot]
+            else:
+                shown, spots = [], []
+                if place in old:
+                    shown.append((old[place], 1 - _ramp(t, 0.15, 0.4)))
+                    spots.append(a)
+                if place in new:
+                    shown.append((new[place], _ramp(t, 0.7, 0.95)))
+                    spots.append(b)
+            middle = where[list(place), :2].mean(axis=0)
+            for (label, opacity), spot in zip(shown, spots):
+                if opacity > 0.01:
+                    made = self._text(f"({label})", 0.22 * self.scale, self.theme.stereo)
+                    group.add(made.move_to(self._at(middle + spot)).set_opacity(opacity))
 
     def _hydrogens(self, letter: VMobject, count: int, side: np.ndarray, color: str) -> VGroup:
         h = self._text("H", CAP * self.scale, color)
@@ -483,9 +582,7 @@ class Mechanism:
         state, where = self.states[index], self.positions[index]
         xy, look = where[:, :2], self.dressing[index]
         blocks = [(xy[i], {i}) for i in range(len(state.atoms))]
-        blocks += [
-            (xy[i] + side * [0.36, 0.45], {i}) for i, side in look.h_side.items()
-        ]
+        blocks += [(xy[i] + side * [0.36, 0.45], {i}) for i, side in look.h_side.items()]
         blocks += [
             (self._pair_point(atom, state, look.pair_angle[p], where), {("pair", p)})
             for p, atom in state.lone_pairs.items()
@@ -495,6 +592,10 @@ class Mechanism:
             (xy[i] + 0.5 * unit(look.charge_angle[i]), {("charge", i)})
             for i, q in enumerate(state.charges)
             if q
+        ]
+        blocks += [
+            (xy[list(place)].mean(axis=0) + spot, {("label", *place)})
+            for place, spot in look.label_at.items()
         ]
         for a, b in state.bonds:
             # Points along each bond, leaving out the end an arrow may need to reach.
@@ -586,7 +687,10 @@ class Mechanism:
         end = end + reach * (fall - end) / np.linalg.norm(fall - end)
         s = np.linspace(0, 1, 60)[:, None]
         return (
-            (1 - s) ** 3 * start + 3 * (1 - s) ** 2 * s * lift + 3 * (1 - s) * s**2 * fall + s**3 * end
+            (1 - s) ** 3 * start
+            + 3 * (1 - s) ** 2 * s * lift
+            + 3 * (1 - s) * s**2 * fall
+            + s**3 * end
         )
 
     def arrows(self, index: int, progress: list[float], opacity: float = 1.0) -> VGroup:
