@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from itertools import combinations
 
 import numpy as np
 from rdkit import Chem
 from rdkit.Chem import rdDepictor
 
-from .model import UNDRAWN, State, Step, anticlockwise, bond_key, with_likely_sides
+from .model import (
+    UNDRAWN,
+    Closure,
+    State,
+    Step,
+    anticlockwise,
+    bond_key,
+    chain,
+    closures,
+    with_likely_sides,
+)
 
 APPROACH = 2.1  # distance between two atoms about to bond
 CLEARANCE = 1.9  # smallest gap between separate molecules
+OPENING = 1.7  # distance between two ends of one molecule that are about to bond
 DIRECTIONS = [math.radians(15 * k) for k in range(24)]
 
 Positions = np.ndarray  # shape (atoms, 3); z > 0 points at the viewer
@@ -57,7 +69,6 @@ class Story:
     """Facts about the whole reaction, so that every step is drawn in the same way."""
 
     reacting: frozenset[tuple[int, int]]  # bonds that form or break at some point
-    ringed: frozenset[tuple[int, int]]  # bonds that are in a ring at some point
 
     @classmethod
     def of(cls, states: list[State]) -> Story:
@@ -66,8 +77,7 @@ class Story:
             for old, new in zip(states, states[1:])
             for key in old.bonds.keys() ^ new.bonds.keys()
         }
-        ringed = {key for s in states for key in s.bonds if _branch(s, *key) is None}
-        return cls(frozenset(reacting), frozenset(ringed))
+        return cls(frozenset(reacting))
 
     def reacts(self, a: int, b: int) -> bool:
         return bond_key(a, b) in self.reacting
@@ -106,8 +116,11 @@ def _wedge_bond(state: State, centre: int, story: Story) -> int:
         branch = _branch(state, n, centre)
         return (
             state.bonds[bond_key(centre, n)] > 1,
-            bond_key(centre, n) in story.ringed,
+            branch is None,  # the bond is in a ring
             n in state.handed,  # a wedge between two stereocentres is ambiguous
+            # An atom that bridges two stereocentres, as in an epoxide or norbornene, is the
+            # clearest place to show which face it is on.
+            sum(m in state.handed for m in state.neighbours(n)) < 2,
             story.reacts(centre, n),
             state.atoms[n].symbol in "CH",
             len(branch or ()),
@@ -140,10 +153,17 @@ def wedges(state: State, where: Positions, story: Story) -> dict[tuple[int, int]
     return found
 
 
-def place(state: State, step: Step | None, before: Positions | None, story: Story) -> Positions:
+def place(
+    state: State,
+    step: Step | None,
+    before: Positions | None,
+    story: Story,
+    later: Sequence[Step] = (),
+) -> Positions:
     """Positions for ``state``, ready for ``step`` to happen next.
 
     ``before`` holds the previous positions, so that molecules stay where they were.
+    ``later`` holds the steps after ``step``, so that a chain can curl up in good time.
     """
     xy = np.zeros((len(state.atoms), 2))
     fragments = state.fragments()
@@ -157,8 +177,29 @@ def place(state: State, step: Step | None, before: Positions | None, story: Stor
     tucked.pop(None, None)
     solid = [[a for a in atoms if a not in floating and a not in tucked] for atoms in fragments]
 
-    for atoms in solid:
-        xy[atoms] = _flat(state, atoms, None if before is None else before[:, :2])
+    meetings = [
+        c for c in (closures(state, step) if step else []) if _all_in(solid, [*c.one, *c.two])
+    ]
+    curls: dict[int, tuple[list[int], bool]] = {}  # fragment -> (chain, does it close?)
+    for closure in meetings:
+        for path in (closure.one, closure.two):
+            curls[home[path[0]]] = (path, False)
+    for a, b, path in _ring_closures(state, step, later):
+        if len(curls.get(home[a], ([], False))[0]) < 2 and _all_in(solid, path):
+            curls[home[a]] = (path, True)
+
+    for f, atoms in enumerate(solid):
+        old = None if before is None else before[:, :2]
+        path, closes = curls.get(f, ([], False))
+        xy[atoms] = _flat(state, atoms, old, path)
+        if len(path) > 2:
+            _curl(state, xy, path, closes)
+            if closes:
+                _turn_out_leaving_groups(state, step, xy, path)
+            centred = xy[atoms] - xy[atoms].mean(axis=0)
+            if old is not None:
+                middle = old[atoms].mean(axis=0)
+                xy[atoms] = _aligned(centred, old[atoms] - middle) + middle
 
     def turn(f: int, atom: int, now: float, wanted: float) -> None:
         pivot = xy[atom].copy()
@@ -167,7 +208,14 @@ def place(state: State, step: Step | None, before: Positions | None, story: Stor
     # Bring together the molecules that are about to bond.
     groups = [{f} for f in range(len(fragments))]
     placed: set[int] = set()
-    for donor, acceptor in _bonds_to_form(state, step):
+    for closure in meetings:
+        f1, f2 = home[closure.one[0]], home[closure.two[0]]
+        if f1 in placed or f2 in placed:
+            continue
+        _dock(state, step, closure, xy, solid[f1], solid[f2], story, before is None)
+        placed |= {f1, f2}
+        groups = [g for g in groups if not g & {f1, f2}] + [{f1, f2}]
+    for donor, acceptor in step.new_bonds(state) if step else []:
         fd, fa = home[donor], home[acceptor]
         if fd == fa or any(fd in g and fa in g for g in groups):
             continue
@@ -208,8 +256,170 @@ def place(state: State, step: Step | None, before: Positions | None, story: Stor
     return out
 
 
-def _flat(state: State, atoms: list[int], before: np.ndarray | None) -> np.ndarray:
-    mol = with_likely_sides(state).to_mol(atoms)
+def _all_in(groups: list[list[int]], atoms: list[int]) -> bool:
+    return set(atoms) <= {a for group in groups for a in group}
+
+
+def _ring_closures(
+    state: State, step: Step | None, later: Sequence[Step]
+) -> list[tuple[int, int, list[int]]]:
+    """(atom, atom, chain between them) for bonds that will join two ends of one molecule."""
+    found = []
+    for upcoming in [step, *later] if step else []:
+        for a, b in upcoming.new_bonds(state):
+            path = chain(state, upcoming, a, b)
+            if len(path) > 2:
+                found.append((a, b, path))
+    return found
+
+
+def _curl(state: State, xy: np.ndarray, path: list[int], closes: bool) -> None:
+    """Bend a chain round into the shape of the ring it is about to be part of.
+
+    If the chain ``closes`` on itself, its two ends are left a little apart.
+    """
+
+    def side(i: int, j: int, k: int) -> float:
+        """Which side of the line from path[i] to path[j] path[k] is on."""
+        along, off = xy[path[j]] - xy[path[i]], xy[path[k]] - xy[path[i]]
+        return float(along[0] * off[1] - along[1] * off[0])
+
+    for i in range(1, len(path) - 2):
+        a, b = path[i], path[i + 1]
+        far = _branch(state, b, a)
+        if far is None or bond_key(a, b) in state.sides:
+            continue
+        if side(i, i + 1, i - 1) * side(i, i + 1, i + 2) < 0:
+            moved = sorted(far)
+            xy[moved] = _mirrored(xy[moved], xy[a], xy[b])
+    if not closes:
+        return
+
+    def opened(angle: float) -> np.ndarray:
+        """The chain with the angle at every flexible corner widened."""
+        out = xy.copy()
+        for i in range(1, len(path) - 1):
+            last, here, following = path[i - 1], path[i], path[i + 1]
+            ahead, behind = _branch(state, following, here), _branch(state, last, here)
+            if ahead is None and behind is None:
+                continue
+            way = 1 if side(i - 1, i, i + 1) < 0 else -1
+            turns = [(ahead, way * angle)] if ahead is not None else [(behind, -way * angle)]
+            for n in state.neighbours(here):
+                extra = _branch(state, n, here)
+                if n not in (last, following) and extra is not None and ahead and behind:
+                    turns.append((extra, way * angle / 2))
+            for atoms, by in turns:
+                moved = sorted(atoms)
+                out[moved] = (out[moved] - out[here]) @ rotation(by).T + out[here]
+        return out
+
+    def misfit(angle: float) -> float:
+        out = opened(angle)
+        gap_now = float(np.linalg.norm(out[path[0]] - out[path[-1]]))
+        return abs(gap_now - OPENING) + 0.1 * abs(angle)
+
+    now = float(np.linalg.norm(xy[path[0]] - xy[path[-1]]))
+    if len(path) > 5 or not OPENING - 0.1 <= now <= 2.2:
+        xy[:] = opened(min(np.radians(np.arange(-30, 61, 1.0)), key=misfit))
+        # Set the gap upright or level.
+        across = angle_of(xy[path[-1]] - xy[path[0]])
+        whole = sorted(next(f for f in state.fragments() if path[0] in f))
+        by = round(across / (math.pi / 2)) * (math.pi / 2) - across
+        xy[whole] = (xy[whole] - xy[path[0]]) @ rotation(by).T + xy[path[0]]
+
+
+def _turn_out_leaving_groups(
+    state: State, step: Step | None, xy: np.ndarray, path: list[int]
+) -> None:
+    """Point a leaving group away from the end of the chain that will push it out."""
+    broken = {
+        bond_key(*arrow.source)
+        for arrow in (step.arrows if step else [])
+        if len(arrow.source) == 2 and state.bonds.get(bond_key(*arrow.source)) == 1
+    }
+    for end, inner, attacker in ((path[0], path[1], path[-1]), (path[-1], path[-2], path[0])):
+        groups = [n for n in state.neighbours(end) if n != inner]
+        leaving = [n for n in groups if bond_key(n, end) in broken]
+        branches = {n: _branch(state, n, end) for n in groups}
+        if len(leaving) != 1 or len(groups) > 2 or None in branches.values():
+            continue
+        inward = angle_of(xy[inner] - xy[end])
+        slots = sorted(
+            (inward + 2 * math.pi / 3, inward - 2 * math.pi / 3),
+            key=lambda way: -gap(way, angle_of(xy[attacker] - xy[end])),
+        )
+        for n, way in zip(sorted(groups, key=lambda n: n != leaving[0]), slots):
+            moved = sorted(branches[n])
+            by = way - angle_of(xy[n] - xy[end])
+            xy[moved] = (xy[moved] - xy[end]) @ rotation(by).T + xy[end]
+
+
+def _dock(
+    state: State,
+    step: Step,
+    closure: Closure,
+    xy: np.ndarray,
+    one: list[int],
+    two: list[int],
+    story: Story,
+    fresh: bool,
+) -> None:
+    """Turn two molecules face to face, so that both of their new bonds are short and uncrossed."""
+
+    def opening(path: list[int], atoms: list[int]) -> float:
+        """The direction in which a chain faces its partner."""
+        if len(path) == 1:
+            return _approach(state, step, path[0], xy, story)
+        ends = xy[path[-1]] - xy[path[0]]
+        normal = unit(angle_of(ends) + math.pi / 2)
+        body = path[1:-1] or [a for a in atoms if a not in path]
+        lean = (xy[body].mean(axis=0) - middle(path)) @ normal if body else 0.0
+        return angle_of(-normal if lean > 1e-6 else normal)
+
+    def middle(path: list[int]) -> np.ndarray:
+        return (xy[path[0]] + xy[path[-1]]) / 2
+
+    def turn(atoms: list[int], about: np.ndarray, by: float) -> None:
+        xy[atoms] = (xy[atoms] - about) @ rotation(by).T + about
+
+    still, moving, fixed, mover = closure.one, closure.two, one, two
+    if not fresh and len(two) > len(one):
+        still, moving, fixed, mover = moving, still, mover, fixed
+    way = opening(still, fixed)
+    if fresh:
+        turn(fixed, middle(still), -way)
+        way = 0.0
+    turn(mover, middle(moving), way + math.pi - opening(moving, mover))
+    xy[mover] += middle(still) - middle(moving)
+    along, across = unit(way), unit(way + math.pi / 2)
+    if ((xy[still[-1]] - xy[still[0]]) @ across) * ((xy[moving[-1]] - xy[moving[0]]) @ across) < 0:
+        off = (xy[mover] - middle(moving)) @ across
+        xy[mover] -= 2 * np.outer(off, across)
+
+    pairs = {(still[0], moving[0]), (still[-1], moving[-1])}
+    bonding = np.array([[(a, b) in pairs for b in mover] for a in fixed])
+    for distance in np.arange(1.7, 8.0, 0.1):
+        spots = xy[mover] + distance * along
+        apart = np.linalg.norm(xy[fixed][:, None] - spots[None], axis=2)
+        if apart[bonding].min() >= 1.8 and apart[~bonding].min(initial=9.0) >= 1.5:
+            break
+    xy[mover] = spots
+
+
+def _mirrored(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """``points`` reflected across the line from ``a`` to ``b``."""
+    axis = (b - a) / np.linalg.norm(b - a)
+    arm = points - a
+    return a + 2 * np.outer(arm @ axis, axis) - arm
+
+
+def _flat(state: State, atoms: list[int], before: np.ndarray | None, path: list[int]) -> np.ndarray:
+    """One molecule on its own. ``path`` is a chain that will be curled up afterwards."""
+    likely = with_likely_sides(state)
+    bends = {bond_key(a, b) for a, b in zip(path[1:-1], path[2:-1])} - state.sides.keys()
+    likely = replace(likely, sides={k: v for k, v in likely.sides.items() if k not in bends})
+    mol = likely.to_mol(atoms)
     mol.UpdatePropertyCache(strict=False)
     Chem.FastFindRings(mol)
     Chem.SetConjugation(mol)
@@ -325,11 +535,6 @@ def _least_motion(mol: Chem.Mol, flat: np.ndarray, old: np.ndarray) -> np.ndarra
             break
         flat = found
     return flat
-
-
-def _bonds_to_form(state: State, step: Step | None) -> list[tuple[int, int]]:
-    made = [arrow.new_bond() for arrow in step.arrows] if step else []
-    return [pair for pair in made if pair and bond_key(*pair) not in state.bonds]
 
 
 def _approach(state: State, step: Step, atom: int, xy: np.ndarray, story: Story) -> float:

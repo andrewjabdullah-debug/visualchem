@@ -153,6 +153,7 @@ class Mechanism:
         self.speed = speed
         self.title, self.result = reaction.title, reaction.result
         self.states, self.steps = reaction._solve()
+        self.also = self.states[-1].also
         self.positions = reaction.positions()
         story = layout.Story.of(self.states)
         self.wedges = [
@@ -427,6 +428,14 @@ class Mechanism:
             for n in state.neighbours(end):
                 if n != other:
                     total += np.sign(round(float(np.dot(where[n, :2] - where[end, :2], normal)), 3))
+        if total == 0:
+            # Inside its own molecule's curve or, for a bare C=C, away from the other molecules.
+            middle = where[[a, b], :2].mean(axis=0)
+            own = next(f for f in state.fragments() if a in f)
+            lean = float(np.dot(where[own, :2].mean(axis=0) - middle, normal))
+            if abs(lean) < 0.1:
+                lean = -float(np.dot(where[:, :2].mean(axis=0) - middle, normal))
+            total = lean if abs(lean) > 0.1 else 0.0
         return 1.0 if total >= 0 else -1.0
 
     # A whole moment
@@ -741,6 +750,10 @@ class Mechanism:
             made.scale(12.5 / made.width)
         return made.to_edge(UP, buff=0.65)
 
+    def note(self, text: str) -> VMobject:
+        made = self._text(text, 0.18, self.theme.quiet, "NORMAL")
+        return made.to_edge(UP, buff=1.22 if self.title else 0.65)
+
     # Playing
 
     def play(self, scene: Scene) -> None:
@@ -785,6 +798,9 @@ class Mechanism:
             scene.wait(0.6 * pace)
 
         changes = say(self.result)
+        if self.also:
+            twin = "Its mirror image" if self.also == "mirror image" else "Another isomer"
+            changes.append(FadeIn(self.note(f"{twin} can form too")))
         if changes:
             scene.play(*changes, run_time=0.5 * pace)
         scene.wait(1.8 * pace)

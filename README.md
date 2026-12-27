@@ -72,6 +72,8 @@ dashes are drawn for you, and the arrangement is followed through every step:
 - **A group that migrates** with its electrons keeps its arrangement.
 - **E2** assumes H and the leaving group are on opposite sides (anti). If both carbons are
   stereocenters, that decides E or Z.
+- **Two bonds formed at once**, as in Diels-Alder or epoxidation, land on the same face. Cis stays
+  cis and trans stays trans.
 - **A carbon that goes flat**, as in SN1, loses its R or S. A new stereocenter is drawn without
   wedges, because either arrangement can form.
 
@@ -86,7 +88,32 @@ is not a mistake: it marks a center that differs only in how two mirror-image ar
 in 1,4-disubstituted cyclohexanes. When neither the SMILES nor the arrows say whether a double bond
 is E or Z, it is drawn as E, with no label.
 
-`examples/sn2_inversion.py` and `examples/e2_stereo.py` show both cases.
+`examples/sn2_inversion.py` and `examples/e2_stereo.py` show SN2 and E2.
+
+## Ring-forming reactions
+
+Write the arrows as usual. When two molecules join at two places in one step, they are turned to
+face each other. When the two ends of one molecule join, the chain is curled up first.
+
+```python
+rxn = Reaction("C1=CC=CC1", "C=CC(=O)OC", title="Diels-Alder")
+rxn.arrow("C1=C2", "C2-C3")
+rxn.arrow("C3=C4", "C4-C6")
+rxn.arrow("C6=C7", "C7-C1")
+rxn.exo("C8")        # leave this out for endo
+```
+
+- **Endo or exo:** endo is drawn unless you call `rxn.exo()`. This is a drawing choice, not a
+  prediction. The endo group is the one with a C=O, C≡N or similar next to the double bond. If you
+  mean another group, name its first atom: `rxn.endo("C8")`. With only alkyl groups there is no
+  strong endo preference, so choose for yourself.
+- **Mirror images:** if both form equally, one is drawn, the video says so, and `rxn.racemic` is
+  `True`. To draw the other one, use `set_stereo` with the opposite label.
+- **Unknown geometry:** if a reacting C=C could be cis or trans and the SMILES does not say, the new
+  centers are left without wedges.
+
+`examples/diels_alder.py`, `epoxidation.py`, `bromination.py`, `claisen.py` and `ring_closing.py`
+show these.
 
 ## What is chemistry and what is illustration
 
@@ -99,10 +126,11 @@ is E or Z, it is drawn as E, with no label.
 
 ## Not supported yet
 
-- Stereochemistry in concerted additions, such as Diels-Alder or epoxidation. Use `set_stereo`.
+- Stereochemistry of electrocyclic reactions (conrotatory or disrotatory), Cope and Claisen
+  rearrangements, and retro Diels-Alder. Use `set_stereo`.
+- Intramolecular Diels-Alder: the product is right, but the starting chain is not folded neatly and
+  its new stereocenters are left open.
 - Chair cyclohexanes, Newman projections and Fischer projections.
-- Tidy layouts for ring-forming reactions such as Diels-Alder. The chemistry works, but the
-  starting molecules are not lined up well.
 - Radicals and single-electron (fishhook) arrows.
 - Energy diagrams, reagents over an arrow, and 3D.
 

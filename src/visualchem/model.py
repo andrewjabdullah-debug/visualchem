@@ -6,6 +6,7 @@ Nothing in this module knows about drawing.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -54,6 +55,9 @@ class State:
     handed: dict[int, tuple[int, ...]] = field(default_factory=dict)
     # Double bond -> (neighbour of its first atom, neighbour of its second, same side?)
     sides: dict[tuple[int, int], tuple[int, int, bool]] = field(default_factory=dict)
+    # Set when one of two equally possible arrangements was picked to draw. Says what the
+    # other one is: "mirror image" or "other isomer".
+    also: str | None = None
 
     def neighbours(self, atom: int) -> list[int]:
         return [b if a == atom else a for a, b in self.bonds if atom in (a, b)]
@@ -183,6 +187,66 @@ class Step:
     arrows: list[Arrow] = field(default_factory=list)
     caption: str | None = None
     stereo: dict[tuple[int, ...], str] = field(default_factory=dict)  # chosen by the author
+    # ("endo" or "exo", the group it describes), when the author chose one.
+    approach: tuple[str, int | None] | None = None
+
+    def new_bonds(self, state: State) -> list[tuple[int, int]]:
+        """(donor, acceptor) pairs that this step joins for the first time."""
+        made = [arrow.new_bond() for arrow in self.arrows]
+        return [pair for pair in made if pair and bond_key(*pair) not in state.bonds]
+
+    def changing(self) -> set[tuple[int, int]]:
+        """Bonds that gain or lose electrons."""
+        found = {bond_key(*arrow.source) for arrow in self.arrows if len(arrow.source) == 2}
+        return found | {bond_key(*made) for arrow in self.arrows if (made := arrow.new_bond())}
+
+
+@dataclass(frozen=True)
+class Closure:
+    """Two molecules joining at two places at once, which closes a ring.
+
+    ``one`` and ``two`` are the chains of atoms inside each molecule, listed so that their
+    first atoms bond to each other, and so do their last. A chain can be a single atom.
+    """
+
+    one: list[int]
+    two: list[int]
+
+
+def chain(state: State, step: Step, start: int, end: int) -> list[int]:
+    """The atoms from ``start`` to ``end``, along the reacting bonds if they connect the two."""
+
+    def shortest(allowed: set[tuple[int, int]]) -> list[int] | None:
+        came_from, queue = {start: start}, [start]
+        for atom in queue:
+            for n in state.neighbours(atom):
+                if n not in came_from and bond_key(atom, n) in allowed:
+                    came_from[n] = atom
+                    queue.append(n)
+        if end not in came_from:
+            return None
+        path = [end]
+        while path[-1] != start:
+            path.append(came_from[path[-1]])
+        return path[::-1]
+
+    return shortest(step.changing() & state.bonds.keys()) or shortest(set(state.bonds)) or []
+
+
+def closures(state: State, step: Step) -> list[Closure]:
+    """Every pair of molecules that this step joins at two places at once."""
+    home = {atom: f for f, atoms in enumerate(state.fragments()) for atom in atoms}
+    joins: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for a, b in step.new_bonds(state):
+        if home[a] != home[b]:
+            a, b = (a, b) if home[a] < home[b] else (b, a)
+            joins.setdefault((home[a], home[b]), []).append((a, b))
+    return [
+        Closure(chain(state, step, a, c), chain(state, step, b, d))
+        for pairs in joins.values()
+        if len(pairs) == 2
+        for (a, b), (c, d) in [pairs]
+    ]
 
 
 # Electrons an atom may have around it. Anything not listed can go up to 12.
@@ -373,8 +437,11 @@ def apply_step(state: State, step: Step) -> tuple[State, Step]:
     after = replace(
         after, handed=_carry_handedness(state, after, done), sides=_carry_sides(state, after)
     )
-    after = _choose_stereo(after, step.stereo)
-    return after, Step(done, step.caption, step.stereo)
+    options = _added_together(state, after, step)
+    after = _choose_stereo(options, step.stereo, settled=after.handed.keys())
+    if state.also and not after.also and after.handed:
+        after = replace(after, also=state.also)
+    return after, replace(step, arrows=done)
 
 
 def _orders(state: State, atom: int) -> dict[int, int]:
@@ -449,7 +516,208 @@ def anticlockwise(points: list) -> bool:
     return bool(np.linalg.det([p - first for p in rest]) < 0)
 
 
-def _choose_stereo(state: State, wanted: dict[tuple[int, ...], str]) -> State:
+# Two molecules joining at two places at once. They meet face to face, so both new bonds are on
+# the same side of each one. Picture them as two parallel sheets seen from above: the ends of
+# each chain are at the top and bottom, and the middle of the first chain is on the left.
+
+_INWARD = {"next": (-0.87, -0.5), "inside": (0.87, -0.5), "outside": (0.0, 1.0)}  # long chain
+_PAIR = {"next": (0.0, -1.0), "left": (-0.87, 0.5), "right": (0.87, 0.5)}  # double bond
+
+
+def _added_together(before: State, after: State, step: Step) -> list[State]:
+    """``after`` with its new stereocentres filled in: one state for each way to meet.
+
+    The preferred way comes first, followed by its mirror image.
+    """
+    found = closures(before, step)
+    if step.approach and not any(len(c.one) > 1 and len(c.two) > 1 for c in found):
+        raise ChemistryError(
+            "Endo and exo need two molecules that join at two places at once, as in Diels-Alder."
+        )
+    options = [after]
+    for closure in found:
+        one, two = closure.one, closure.two
+        if len(one) < len(two):
+            one, two = two, one
+        exo_first = bool(step.approach and step.approach[0] == "exo")
+        group = step.approach[1] if step.approach else None
+        ways = []
+        for exo in (exo_first, not exo_first):
+            handed = {
+                **_face(before, after, step, one, two, up=1, flipped=False, group=None),
+                **_face(before, after, step, two, one, up=-1, flipped=exo, group=group),
+            }
+            ways.append(handed)
+            ways.append({centre: mirror(around) for centre, around in handed.items()})
+        options = [replace(o, handed={**o.handed, **way}) for way in ways for o in options]
+    different: dict[str, State] = {}
+    for option in options:
+        different.setdefault(option.smiles() if len(options) > 1 else "", option)
+    return list(different.values())
+
+
+def _face(
+    before: State,
+    after: State,
+    step: Step,
+    path: list[int],
+    partner: list[int],
+    up: int,
+    flipped: bool,
+    group: int | None,
+) -> dict[int, tuple[int, ...]]:
+    """Handedness of the ends of ``path`` when ``partner`` lands on one face of it."""
+    links = [bond_key(a, b) for a, b in zip(path, path[1:])]
+    if group is not None and len(path) != 2:
+        raise ChemistryError("Endo and exo describe a group on the double bond of two atoms.")
+    if not links or not set(links) <= step.changing():
+        return {}
+    spots: dict[int, dict[int, str]] = {}  # end -> neighbour -> its place in the sheet
+    if len(path) == 2:
+        a, b = path
+        known = _arrangement(before, a, b)
+        near_a, near_b = _other_groups(before, a, b), _other_groups(before, b, a)
+        if group is not None and group not in (*near_a, *near_b):
+            names = [before.atoms[n].name for n in (*near_a, *near_b) if n != UNDRAWN]
+            raise ChemistryError(
+                f"{before.atoms[group].name} is not attached to the double bond that reacts. "
+                f"Choose from {', '.join(names) or 'nothing: it has only hydrogens'}."
+            )
+        if known is None or len(near_a) != 2 or len(near_b) != 2:
+            return {}
+        first_a, first_b, together = known
+        if not together:
+            first_b = next((n for n in near_b if n != first_b), first_b)
+        # first_a and first_b are now on the same side of the double bond.
+        ranked = max(
+            [(_pull(before, n), n == first_a) for n in near_a]
+            + [(_pull(before, n), n == first_b) for n in near_b],
+            key=lambda r: r[0],
+        )
+        leads = ranked[1] if group is None else group in (first_a, first_b)
+        left, right = ("left", "right") if leads != flipped else ("right", "left")
+        for end, inner, first, near in ((a, b, first_a, near_a), (b, a, first_b, near_b)):
+            spots[end] = {inner: "next", **{n: left if n == first else right for n in near}}
+        shape = _PAIR
+    else:
+        for end, inner, beyond in (path[:3], path[:-4:-1]):
+            known = _arrangement(before, end, inner)
+            near = _other_groups(before, end, inner)
+            if known is None or len(near) != 2:
+                continue
+            first, reference, together = known
+            inside = together == (reference == beyond)
+            spots[end] = {
+                inner: "next",
+                **{n: "inside" if (n == first) == inside else "outside" for n in near},
+            }
+        shape = _INWARD
+
+    handed = {}
+    for end, places in spots.items():
+        index = 0 if end == path[0] else -1
+        if len(places) != 3 or not _is_centre(after, end):
+            continue
+        turned = 1 if index == 0 else -1  # the last end is the first one, upside down
+        points = {n: (shape[p][0], turned * shape[p][1], 0.0) for n, p in places.items()}
+        if flipped and shape is _INWARD:
+            points = {n: (-x, y, z) for n, (x, y, z) in points.items()}
+        points[partner[index]] = (0.0, 0.0, float(up))
+        around = tuple(points)
+        handed[end] = around if anticlockwise([points[n] for n in around]) else mirror(around)
+    return handed
+
+
+def _other_groups(state: State, atom: int, partner: int) -> list[int]:
+    """What ``atom`` carries besides ``partner``. Two hydrogens in its label give nothing."""
+    near = [n for n in state.neighbours(atom) if n != partner]
+    return near + [UNDRAWN] * state.atoms[atom].hydrogens
+
+
+def _is_centre(state: State, atom: int) -> bool:
+    return atom not in state.handed and (
+        len(state.neighbours(atom)) + min(state.atoms[atom].hydrogens, 1) == 4
+    )
+
+
+def _pull(state: State, atom: int) -> int:
+    """How strongly a group prefers to sit under the diene (the endo rule)."""
+    if atom == UNDRAWN or state.atoms[atom].symbol == "H":
+        return 0
+    multiple = [n for n, order in _orders(state, atom).items() if order > 1]
+    if any(state.atoms[n].symbol != "C" for n in multiple):
+        return 3
+    return 2 if multiple else 1
+
+
+def ring_through(state: State, a: int, b: int) -> list[int] | None:
+    """The other atoms of the smallest ring that holds the bond a-b, from a's side to b's."""
+    came_from, queue = {a: a}, [a]
+    for atom in queue:
+        for n in state.neighbours(atom):
+            if n not in came_from and {atom, n} != {a, b}:
+                came_from[n] = atom
+                queue.append(n)
+    if b not in came_from:
+        return None
+    path = [came_from[b]]
+    while came_from[path[-1]] != a:
+        path.append(came_from[path[-1]])
+    return path[::-1]
+
+
+def _arrangement(state: State, a: int, b: int) -> tuple[int, int, bool] | None:
+    """(neighbour of a, neighbour of b, same side?) for a double bond, or None if unknown."""
+    key = bond_key(a, b)
+    if state.bonds.get(key) != 2:
+        return None
+    if key in state.sides:
+        near_a, near_b, together = state.sides[key]
+        return (near_a, near_b, together) if key == (a, b) else (near_b, near_a, together)
+    ring = ring_through(state, a, b)
+    if ring and len(ring) <= 5:  # a trans double bond does not fit in a small ring
+        return ring[0], ring[-1], True
+    near_a, near_b = _other_groups(state, a, b), _other_groups(state, b, a)
+    if not near_a or not near_b:
+        return None
+    mol = state.to_mol()
+    Chem.SanitizeMol(mol)
+    middle = mol.GetBondBetweenAtoms(a, b).GetIdx()
+    for place in Chem.FindPotentialStereo(mol):
+        if place.type == Chem.StereoType.Bond_Double and place.centeredOn == middle:
+            return None  # it could be E or Z, and nobody said which
+    return near_a[0], near_b[0], True
+
+
+def _choose_stereo(
+    options: list[State], wanted: dict[tuple[int, ...], str], settled: Collection[int]
+) -> State:
+    """The first option that can have the labels the author asked for.
+
+    ``settled`` lists the stereocentres that were there before.
+    """
+    fitting, problem = [], None
+    for option in options:
+        try:
+            fitting.append(_with_labels(option, wanted))
+        except ChemistryError as error:
+            problem = problem or error
+    if problem and not fitting:
+        raise problem
+    chosen = fitting[0]
+    if len(options) > 1 and len(fitting) > 1:
+        flipped = {
+            c: around if c in settled else mirror(around) for c, around in chosen.handed.items()
+        }
+        twin = replace(chosen, handed=flipped).smiles()
+        if twin != chosen.smiles() and twin in {f.smiles() for f in fitting}:
+            everything = {c: mirror(around) for c, around in chosen.handed.items()}
+            exact = replace(chosen, handed=everything).smiles() == twin
+            chosen = replace(chosen, also="mirror image" if exact else "other isomer")
+    return chosen
+
+
+def _with_labels(state: State, wanted: dict[tuple[int, ...], str]) -> State:
     for place, label in wanted.items():
         name = "-".join(state.atoms[a].name for a in place)
         fixed = state.stereo().get(place)
@@ -492,6 +760,9 @@ def with_likely_sides(state: State) -> State:
     for key, order in state.bonds.items():
         ends = _ends(state, key)
         if order != 2 or key in state.sides or not ends:
+            continue
+        ring = ring_through(state, *key)
+        if ring and len(ring) <= 5:
             continue
         for together in (False, True):
             trial = replace(state, sides={**state.sides, key: (*ends, together)})

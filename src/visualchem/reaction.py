@@ -95,6 +95,25 @@ class Reaction:
         self._steps[-1].stereo[tuple(sorted(where))] = label
         return self
 
+    def endo(self, group: str | None = None) -> Reaction:
+        """In this step's cycloaddition, tuck ``group`` under the diene.
+
+        group: an atom attached to the double bond that reacts, such as "C7". Left out, it is
+               the group that the endo rule picks. This is also what happens if you say nothing.
+        """
+        return self._approach("endo", group)
+
+    def exo(self, group: str | None = None) -> Reaction:
+        """In this step's cycloaddition, point ``group`` away from the diene."""
+        return self._approach("exo", group)
+
+    def _approach(self, way: str, group: str | None) -> Reaction:
+        place = read_place(self._start, group) if group else (None,)
+        if len(place) != 1:
+            raise ValueError(f"Name one atom of the group, not {group!r}.")
+        self._steps[-1].approach = (way, place[0])
+        return self
+
     # Looking at the outcome
 
     def _solve(self) -> tuple[list[State], list[Step]]:
@@ -126,13 +145,23 @@ class Reaction:
             for s in self.states
         ]
 
+    @property
+    def racemic(self) -> bool:
+        """Whether the mirror image of the drawn product forms just as easily.
+
+        Only ring-forming additions are followed. ``stereo`` and ``products`` describe the one
+        that is drawn.
+        """
+        return self.states[-1].also == "mirror image"
+
     def positions(self) -> list[layout.Positions]:
         """Atom positions for each state, in bond lengths."""
         states, steps = self._solve()
         story = layout.Story.of(states)
         found: list[layout.Positions] = []
-        for state, step in zip(states, [*steps, None]):
-            found.append(layout.place(state, step, found[-1] if found else None, story))
+        for i, (state, step) in enumerate(zip(states, [*steps, None])):
+            before = found[-1] if found else None
+            found.append(layout.place(state, step, before, story, steps[i + 1 :]))
         return found
 
     # Showing it
@@ -191,11 +220,17 @@ class Reaction:
                         for a in step.arrows
                     ],
                     "stereo": {name(place): label for place, label in step.stereo.items()},
+                    "approach": step.approach
+                    and {
+                        "way": step.approach[0],
+                        "group": None if step.approach[1] is None else name(step.approach[1:]),
+                    },
                 }
                 for step in steps
             ],
             "frames": [
                 {
+                    "also": state.also,
                     "atoms": [
                         {
                             "name": atom.name,
@@ -243,4 +278,6 @@ class Reaction:
                 rxn.arrow(arrow["from"], arrow["to"], arrow.get("bend"))
             for place, label in step.get("stereo", {}).items():
                 rxn.set_stereo(place, label)
+            if approach := step.get("approach"):
+                rxn._approach(approach["way"], approach["group"])
         return rxn
