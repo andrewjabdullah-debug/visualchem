@@ -51,6 +51,8 @@ class State:
     charges: tuple[int, ...]
     bonds: dict[tuple[int, int], int]  # (atom, atom) -> order
     lone_pairs: dict[int, int]  # pair id -> atom that owns it
+    # Unpaired electrons, id -> atom. Their ids are never the same as those of lone pairs.
+    singles: dict[int, int] = field(default_factory=dict)
     # Stereocentre -> its four neighbours. Seen from the first, the rest run anticlockwise.
     handed: dict[int, tuple[int, ...]] = field(default_factory=dict)
     # Double bond -> (neighbour of its first atom, neighbour of its second, same side?)
@@ -65,9 +67,13 @@ class State:
     def pairs_on(self, atom: int) -> list[int]:
         return [pair for pair, owner in self.lone_pairs.items() if owner == atom]
 
+    def singles_on(self, atom: int) -> list[int]:
+        return [single for single, owner in self.singles.items() if owner == atom]
+
     def electrons_around(self, atom: int) -> int:
         shared = sum(order for key, order in self.bonds.items() if atom in key)
-        return 2 * (shared + self.atoms[atom].hydrogens + len(self.pairs_on(atom)))
+        paired = 2 * (shared + self.atoms[atom].hydrogens + len(self.pairs_on(atom)))
+        return paired + len(self.singles_on(atom))
 
     def fragments(self) -> list[list[int]]:
         seen: set[int] = set()
@@ -96,6 +102,7 @@ class State:
             rd = Chem.Atom(self.atoms[atom].symbol)
             rd.SetFormalCharge(self.charges[atom])
             rd.SetNumExplicitHs(self.atoms[atom].hydrogens)
+            rd.SetNumRadicalElectrons(len(self.singles_on(atom)))
             rd.SetNoImplicit(True)
             mol.AddAtom(rd)
         kinds = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE}
@@ -153,17 +160,19 @@ class State:
 
 @dataclass(frozen=True)
 class Arrow:
-    """One curved arrow: two electrons moving from a lone pair or bond.
+    """One curved arrow: electrons moving from a lone pair, a radical or a bond.
 
-    ``source`` is one atom (its lone pair) or two atoms (their bond).
+    ``source`` is one atom (its lone pair or unpaired electron) or two atoms (their bond).
     ``target`` is one atom or two atoms (a bond to form or strengthen).
+    ``single`` marks a fishhook, which moves one electron rather than two.
     """
 
     source: tuple[int, ...]
     target: tuple[int, ...]
     bend: str | None = None  # "left" or "right" of travel; None picks a side
     order: int | None = None  # the bond order the author wrote, as in "C1=O1"
-    pair: int | None = None  # the lone pair used; filled in when applied
+    pair: int | None = None  # the lone pair or unpaired electron; filled in when applied
+    single: bool = False
 
     def new_bond(self) -> tuple[int, int] | None:
         """The (donor, acceptor) atoms that end up sharing these electrons."""
@@ -191,9 +200,16 @@ class Step:
     approach: tuple[str, int | None] | None = None
 
     def new_bonds(self, state: State) -> list[tuple[int, int]]:
-        """(donor, acceptor) pairs that this step joins for the first time."""
-        made = [arrow.new_bond() for arrow in self.arrows]
-        return [pair for pair in made if pair and bond_key(*pair) not in state.bonds]
+        """(donor, acceptor) pairs that this step joins for the first time.
+
+        Two fishhooks that meet in one bond count once.
+        """
+        made: dict[tuple[int, int], tuple[int, int]] = {}
+        for arrow in self.arrows:
+            pair = arrow.new_bond()
+            if pair and bond_key(*pair) not in state.bonds:
+                made.setdefault(bond_key(*pair), pair)
+        return list(made.values())
 
     def changing(self) -> set[tuple[int, int]]:
         """Bonds that gain or lose electrons."""
@@ -272,20 +288,20 @@ def parse(smiles: list[str], show_h: list[str] | str | None = None) -> State:
 
     table = Chem.GetPeriodicTable()
     names = _names(combined)
-    atoms, charges, lone_pairs = [], [], {}
+    atoms, charges, lone_pairs, singles = [], [], {}, {}
     for rd in combined.GetAtoms():
         i, symbol = rd.GetIdx(), rd.GetSymbol()
         hydrogens = rd.GetTotalNumHs()
         shared = hydrogens + sum(int(b.GetBondTypeAsDouble()) for b in rd.GetBonds())
         unshared = table.GetNOuterElecs(rd.GetAtomicNum()) - rd.GetFormalCharge() - shared
-        if rd.GetNumRadicalElectrons() or unshared % 2:
-            raise ChemistryError(
-                f"{names[i]} has an unpaired electron. Radicals are not supported yet."
-            )
         atoms.append(Atom(symbol, names[i], hydrogens))
         charges.append(rd.GetFormalCharge())
         for _ in range(max(unshared, 0) // 2):
-            lone_pairs[len(lone_pairs)] = i
+            lone_pairs[len(lone_pairs) + len(singles)] = i
+        # SMILES cannot say whether two electrons on one atom, as in a carbene, are paired.
+        # They are taken to be, which leaves at most one on its own.
+        if unshared > 0 and unshared % 2:
+            singles[len(lone_pairs) + len(singles)] = i
     bonds = {
         bond_key(b.GetBeginAtomIdx(), b.GetEndAtomIdx()): int(b.GetBondTypeAsDouble())
         for b in combined.GetBonds()
@@ -309,7 +325,7 @@ def parse(smiles: list[str], show_h: list[str] | str | None = None) -> State:
             if key[0] != b.GetBeginAtomIdx():
                 ends = ends[::-1]
             sides[key] = (*ends, b.GetStereo() in cis)
-    return State(tuple(atoms), tuple(charges), bonds, lone_pairs, handed, sides)
+    return State(tuple(atoms), tuple(charges), bonds, lone_pairs, singles, handed, sides)
 
 
 def _names(mol: Chem.Mol) -> list[str]:
@@ -336,9 +352,9 @@ def _find(names: list[str], text: str) -> int:
 
 
 def read_place(state: State, text: str) -> tuple[int, ...]:
-    """Turn "O1", "O1 lone pair", "C1-Br1" or "C1-Br1 bond" into atom indexes."""
+    """Turn "O1", "O1 lone pair", "Br1 radical" or "C1-Br1 bond" into atom indexes."""
     core = text.strip()
-    for suffix in ("lone pair", "bond"):
+    for suffix in ("lone pair", "bond", "radical", "electron"):
         if core.lower().endswith(suffix):
             core = core[: -len(suffix)].strip()
     names = [atom.name for atom in state.atoms]
@@ -357,29 +373,22 @@ def written_order(text: str) -> int | None:
 
 
 def apply_step(state: State, step: Step) -> tuple[State, Step]:
-    """Move the electrons. Returns the new state and the step with lone pairs assigned."""
+    """Move the electrons. Returns the new state and the step with electrons assigned."""
     names = [atom.name for atom in state.atoms]
-    charges = list(state.charges)
-    bonds = dict(state.bonds)
-    lone_pairs = dict(state.lone_pairs)
-    unused = dict(state.lone_pairs)
-    next_pair = max(lone_pairs, default=-1) + 1
+    # Electrons are counted one at a time, because a fishhook moves half a bond. An atom owns
+    # one of the two electrons in each bond, so its charge shifts by half of each move.
+    half_charges = [2 * charge for charge in state.charges]
+    shared = {key: 2 * order for key, order in state.bonds.items()}
+    lone_pairs, singles = dict(state.lone_pairs), dict(state.singles)
+    unused_pairs, unused_singles = dict(lone_pairs), dict(singles)
+    next_id = max([*lone_pairs, *singles], default=-1) + 1
     done = []
 
     def label(place: tuple[int, ...]) -> str:
         return "-".join(names[a] for a in place)
 
-    def weaken(a: int, b: int) -> None:
-        key = bond_key(a, b)
-        if not bonds.get(key):
-            raise ChemistryError(f"There is no {label((a, b))} bond for an arrow to start from.")
-        bonds[key] -= 1
-
-    def strengthen(a: int, b: int) -> None:
-        key = bond_key(a, b)
-        bonds[key] = bonds.get(key, 0) + 1
-
     for arrow in step.arrows:
+        count = 1 if arrow.single else 2
         made = arrow.new_bond()
         if arrow.order and state.bonds.get(bond_key(*arrow.source)) != arrow.order:
             kind = {2: "double", 3: "triple"}[arrow.order]
@@ -389,50 +398,61 @@ def apply_step(state: State, step: Step) -> tuple[State, Step]:
             )
         if len(arrow.source) == 1:
             atom = arrow.source[0]
-            pair = next((p for p, owner in unused.items() if owner == atom), None)
-            if pair is None:
-                raise ChemistryError(f"{names[atom]} has no lone pair to start an arrow from.")
+            unused = unused_singles if arrow.single else unused_pairs
+            moved = next((e for e, owner in unused.items() if owner == atom), None)
+            if moved is None:
+                raise ChemistryError(_nothing_to_move(state, atom, arrow.single))
             if made is None or made[0] == made[1]:
+                thing = "unpaired electron" if arrow.single else "lone pair"
                 raise ChemistryError(
-                    f"An arrow from the {names[atom]} lone pair must point to another atom, "
+                    f"An arrow from the {names[atom]} {thing} must point to another atom, "
                     f"or to a bond that includes {names[atom]}."
                 )
-            del unused[pair], lone_pairs[pair]
-            strengthen(*made)
-            charges[made[0]] += 1
-            charges[made[1]] -= 1
-            done.append(replace(arrow, pair=pair))
-        elif len(arrow.target) == 1:
-            end = arrow.target[0]
-            if end not in arrow.source:
-                a, b = (names[i] for i in arrow.source)
-                raise ChemistryError(
-                    f"The {label(arrow.source)} electrons could reach {names[end]} from either "
-                    f"end. Point the arrow at the new bond instead: '{a}-{names[end]}' or "
-                    f"'{b}-{names[end]}'."
-                )
-            weaken(*arrow.source)
-            lone_pairs[next_pair] = end
-            other = next(a for a in arrow.source if a != end)
-            charges[end] -= 1
-            charges[other] += 1
-            done.append(replace(arrow, pair=next_pair))
-            next_pair += 1
+            del unused[moved], (singles if arrow.single else lone_pairs)[moved]
+            half_charges[atom] += 2 * count
         else:
-            if made is None:
+            key = bond_key(*arrow.source)
+            if shared.get(key, 0) < count or key not in state.bonds:
+                raise ChemistryError(
+                    f"There is no {label(arrow.source)} bond for an arrow to start from."
+                )
+            shared[key] -= count
+            for end in key:
+                half_charges[end] += count
+            moved = None
+            if len(arrow.target) == 1:
+                end = arrow.target[0]
+                if end not in arrow.source:
+                    a, b = (names[i] for i in arrow.source)
+                    raise ChemistryError(
+                        f"The {label(arrow.source)} electrons could reach {names[end]} from "
+                        f"either end. Point the arrow at the new bond instead: "
+                        f"'{a}-{names[end]}' or '{b}-{names[end]}'."
+                    )
+                moved, next_id = next_id, next_id + 1
+                (singles if arrow.single else lone_pairs)[moved] = end
+                half_charges[end] -= 2 * count
+            elif made is None:
                 raise ChemistryError(
                     f"The bonds {label(arrow.source)} and {label(arrow.target)} must share "
                     "exactly one atom."
                 )
-            weaken(*arrow.source)
-            strengthen(*made)
-            left_behind = next(a for a in arrow.source if a != made[0])
-            charges[left_behind] += 1
-            charges[made[1]] -= 1
-            done.append(arrow)
+        if made:
+            key = bond_key(*made)
+            shared[key] = shared.get(key, 0) + count
+            for end in key:
+                half_charges[end] -= count
+        done.append(replace(arrow, pair=moved))
 
-    bonds = {key: order for key, order in bonds.items() if order}
-    after = State(state.atoms, tuple(charges), bonds, lone_pairs)
+    for key, electrons in shared.items():
+        if electrons % 2:
+            raise ChemistryError(
+                f"This step leaves one electron on its own in the {label(key)} bond. "
+                "Fishhooks come in twos there: two to form a bond, and two to break one."
+            )
+    bonds = {key: electrons // 2 for key, electrons in shared.items() if electrons}
+    charges = tuple(half // 2 for half in half_charges)
+    after = State(state.atoms, charges, bonds, lone_pairs, singles)
     _check(after)
     after = replace(
         after, handed=_carry_handedness(state, after, done), sides=_carry_sides(state, after)
@@ -442,6 +462,15 @@ def apply_step(state: State, step: Step) -> tuple[State, Step]:
     if state.also and not after.also and after.handed:
         after = replace(after, also=state.also)
     return after, replace(step, arrows=done)
+
+
+def _nothing_to_move(state: State, atom: int, single: bool) -> str:
+    name = state.atoms[atom].name
+    if single:
+        hint = " Use rxn.arrow to move a lone pair." if state.pairs_on(atom) else ""
+        return f"{name} has no unpaired electron to start a fishhook from.{hint}"
+    hint = " Use rxn.fishhook to move its unpaired electron." if state.singles_on(atom) else ""
+    return f"{name} has no lone pair to start an arrow from.{hint}"
 
 
 def _orders(state: State, atom: int) -> dict[int, int]:

@@ -235,6 +235,10 @@ def place(
         groups = [g for g in groups if not g & merged] + [merged]
 
     members = [[a for f in g for a in solid[f]] for g in groups]
+    if before is not None:
+        for group, atoms in zip(groups, members):
+            if len(group) > 1:
+                xy[atoms] = _least_travel(xy[atoms], before[atoms, :2])
     if before is None:
         # Line the rest up from left to right in the order they were written.
         members.sort(key=lambda atoms: (not any(home[a] in placed for a in atoms), min(atoms)))
@@ -580,6 +584,21 @@ def _approach(state: State, step: Step, atom: int, xy: np.ndarray, story: Story)
     )
 
 
+def _least_travel(flat: np.ndarray, old: np.ndarray) -> np.ndarray:
+    """A lined-up group turned or flipped as a whole, so that its atoms have the least way to go.
+
+    It stays as it is unless turning it saves a good part of the journey.
+    """
+    middle = old.mean(axis=0)
+    centred = flat - flat.mean(axis=0)
+    poses = [flat]
+    for shape in (centred, centred * [1, -1]):
+        poses += [shape @ rotation(math.radians(30 * k)).T + middle for k in range(12)]
+    costs = [float(np.sum((pose - old) ** 2)) for pose in poses]
+    best = int(np.argmin(costs))
+    return poses[best] if costs[best] < 0.35 * costs[0] else flat
+
+
 def _separate(xy: np.ndarray, groups: list[list[int]]) -> None:
     for _ in range(200):
         moved = False
@@ -648,11 +667,59 @@ def _tuck_in(state: State, centre: int, hydrogen: int, out: Positions, story: St
     out[hydrogen, :2] = out[centre, :2] + middle + 0.42 * along
 
 
-def between(state: State, start: Positions, end: Positions, t: float) -> Positions:
+def detours(state: State, start: Positions, end: Positions) -> dict[int, np.ndarray]:
+    """Sideways swings that keep molecules from passing through each other.
+
+    Maps the first atom of a molecule to how far it swings out halfway through the step.
+    """
+    groups = state.fragments()
+    times = np.linspace(0, 1, 21)
+    plain = [between(state, start, end, t)[:, :2] for t in times]
+    found: dict[int, np.ndarray] = {}
+
+    def clash(a: list[int], b: list[int]) -> float:
+        """How far two molecules run into each other, beyond how they start and finish."""
+        swing = found.get(a[0], np.zeros(2)) - found.get(b[0], np.zeros(2))
+        gaps = []
+        for t, xy in zip(times, plain):
+            way = xy[a][:, None] - xy[b][None] + math.sin(math.pi * t) * swing
+            gaps.append(float(np.linalg.norm(way, axis=2).min()))
+        return max(min(1.1, gaps[0], gaps[-1]) - min(gaps), 0.0)
+
+    # The molecule with fewer atoms makes way.
+    for mover in sorted(groups, key=len):
+        others = [g for g in groups if g is not mover]
+        if sum(clash(mover, g) for g in others) < 0.2:
+            continue
+        way = end[mover, :2].mean(axis=0) - start[mover, :2].mean(axis=0)
+        if np.linalg.norm(way) < 0.3:
+            continue
+        across = np.array([-way[1], way[0]]) / np.linalg.norm(way)
+        if across[1] < 0:
+            across = -across
+
+        def cost(size: float, mover=mover, across=across, others=others) -> float:
+            found[mover[0]] = size * across
+            return sum(clash(mover, g) for g in others) + 0.02 * abs(size)
+
+        sizes = [0.0, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5]
+        found[mover[0]] = min(sizes, key=cost) * across
+    return {atom: swing for atom, swing in found.items() if swing.any()}
+
+
+def between(
+    state: State,
+    start: Positions,
+    end: Positions,
+    t: float,
+    swings: dict[int, np.ndarray] | None = None,
+) -> Positions:
     """Positions part-way through a step, turning each molecule rather than squashing it."""
     out = np.array(start) * (1 - t) + np.array(end) * t
     for atoms in state.fragments():
+        swing = math.sin(math.pi * t) * (swings or {}).get(atoms[0], np.zeros(2))
         if len(atoms) < 2:
+            out[atoms, :2] += swing
             continue
         p, q = start[atoms, :2], end[atoms, :2]
         cp, cq = p.mean(axis=0), q.mean(axis=0)
@@ -661,5 +728,6 @@ def between(state: State, start: Positions, end: Positions, t: float) -> Positio
             float(np.sum(p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0])), float(np.sum(p * q))
         )
         local = (1 - t) * p + t * (q @ rotation(-angle).T)
-        out[atoms, :2] = local @ rotation(angle * t).T + (1 - t) * cp + t * cq
+        middle = (1 - t) * cp + t * cq + swing
+        out[atoms, :2] = local @ rotation(angle * t).T + middle
     return out

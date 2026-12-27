@@ -71,11 +71,9 @@ def test_ambiguous_names_list_the_choices():
         Reaction("CCBr").arrow("C-Br", "Br")
 
 
-def test_bad_smiles_and_radicals_are_refused():
+def test_bad_smiles_is_refused():
     with pytest.raises(ChemistryError, match="Could not read"):
         Reaction("not a molecule")
-    with pytest.raises(ChemistryError, match="unpaired"):
-        Reaction("[CH3]")
 
 
 def test_round_trip_through_plain_data():

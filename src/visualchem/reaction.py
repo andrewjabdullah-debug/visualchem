@@ -70,10 +70,25 @@ class Reaction:
         to:    an atom ("C1") or a bond ("C1-C2").
         bend:  "left" or "right" of the direction of travel. Chosen for you if left out.
         """
+        return self._add_arrow(from_, to, bend, single=False)
+
+    def fishhook(self, from_: str, to: str, bend: str | None = None) -> Reaction:
+        """Move one electron, as radicals do.
+
+        A new bond needs two fishhooks that meet, and so does a bond that breaks evenly.
+
+        from_: an unpaired electron ("Br1 radical") or a bond ("Br1-Br2 bond").
+        to:    an atom of that bond ("Br1"), or the bond that forms ("C1-Br1").
+        bend:  "left" or "right" of the direction of travel. Chosen for you if left out.
+        """
+        return self._add_arrow(from_, to, bend, single=True)
+
+    def _add_arrow(self, from_: str, to: str, bend: str | None, single: bool) -> Reaction:
         if bend not in (None, "left", "right"):
             raise ValueError("bend must be 'left', 'right' or None.")
         source, target = read_place(self._start, from_), read_place(self._start, to)
-        self._steps[-1].arrows.append(Arrow(source, target, bend, written_order(from_)))
+        order = written_order(from_)
+        self._steps[-1].arrows.append(Arrow(source, target, bend, order, single=single))
         return self
 
     def step(self, caption: str | None = None) -> Reaction:
@@ -216,7 +231,12 @@ class Reaction:
                 {
                     "caption": step.caption,
                     "arrows": [
-                        {"from": source(a), "to": name(a.target), "bend": a.bend}
+                        {
+                            "from": source(a),
+                            "to": name(a.target),
+                            "bend": a.bend,
+                            "electrons": 1 if a.single else 2,
+                        }
                         for a in step.arrows
                     ],
                     "stereo": {name(place): label for place, label in step.stereo.items()},
@@ -238,6 +258,7 @@ class Reaction:
                             "hydrogens": atom.hydrogens,
                             "charge": state.charges[i],
                             "lone_pairs": len(state.pairs_on(i)),
+                            "unpaired": len(state.singles_on(i)),
                             "stereo": state.stereo().get((i,)),
                             "position": [round(float(v), 3) + 0.0 for v in where[i]],
                         }
@@ -275,7 +296,8 @@ class Reaction:
         for step in data["steps"]:
             rxn.step(step.get("caption"))
             for arrow in step["arrows"]:
-                rxn.arrow(arrow["from"], arrow["to"], arrow.get("bend"))
+                single = arrow.get("electrons") == 1
+                rxn._add_arrow(arrow["from"], arrow["to"], arrow.get("bend"), single)
             for place, label in step.get("stereo", {}).items():
                 rxn.set_stereo(place, label)
             if approach := step.get("approach"):

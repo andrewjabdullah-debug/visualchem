@@ -115,6 +115,25 @@ rxn.exo("C8")        # leave this out for endo
 `examples/diels_alder.py`, `epoxidation.py`, `bromination.py`, `claisen.py` and `ring_closing.py`
 show these.
 
+## Radical reactions
+
+Write a radical in square brackets, with its hydrogens: `[Br]`, `[CH3]`, `C[CH]C`. Its unpaired
+electron is drawn as a single dot. Use `rxn.fishhook` to move one electron:
+
+```python
+rxn = Reaction("[Br]", "C=CC", title="Radical addition")
+rxn.fishhook("Br1 radical", "C1-Br1")     # these two meet and make the new bond
+rxn.fishhook("C1=C2 bond", "C1-Br1")
+rxn.fishhook("C1=C2 bond", "C2")          # the other electron stays on C2
+```
+
+A new bond takes two fishhooks, and so does a bond that breaks evenly. If one is missing, the error
+says which bond. Two unpaired electrons on one atom, as in the carbene `Cl[C]Cl`, are read as a lone
+pair. A new stereocenter from a radical is left open, because a radical can react on either face.
+
+`examples/radical_bromination.py`, `radical_addition.py`, `radical_cyclization.py` and
+`radical_polymerization.py` show these.
+
 ## What is chemistry and what is illustration
 
 - **Checked:** charge and electrons are conserved, and a step that gives an atom too many
@@ -131,7 +150,7 @@ show these.
 - Intramolecular Diels-Alder: the product is right, but the starting chain is not folded neatly and
   its new stereocenters are left open.
 - Chair cyclohexanes, Newman projections and Fischer projections.
-- Radicals and single-electron (fishhook) arrows.
+- Single-electron transfer from a metal or a lone pair, as in the Birch reduction.
 - Energy diagrams, reagents over an arrow, and 3D.
 
 ## Development
