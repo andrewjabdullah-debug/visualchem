@@ -1,6 +1,7 @@
 # visualchem
 
 Animate organic reaction mechanisms with a few lines of Python. Built on [Manim](https://www.manim.community).
+This is designed for educators to demonstrate organic chemistry reactions easily. 
 
 ```python
 from visualchem import Reaction
