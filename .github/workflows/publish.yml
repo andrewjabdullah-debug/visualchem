@@ -1,4 +1,5 @@
-# Publishing a release on GitHub puts that version on PyPI, after the tests pass on all three systems.
+# Publishing a release on GitHub puts that version on PyPI, after the tests pass on Windows
+# and Linux. The Mac tests run too, but do not hold up a release: GitHub often has no free Mac.
 # Starting it by hand from the Actions tab only runs the tests and builds the package.
 name: Publish
 
@@ -15,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -24,8 +25,22 @@ jobs:
           python-version: "3.13"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential python3-dev libcairo2-dev libpango1.0-dev
-      - if: runner.os == 'macOS'
-        run: brew install pkg-config cairo pango
+      - run: pip install ".[dev]"
+      - run: pytest -q
+      - run: python examples/sn2.py
+
+  test-mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: brew install pkg-config cairo pango
       - run: pip install ".[dev]"
       - run: pytest -q
       - run: python examples/sn2.py
