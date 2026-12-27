@@ -57,6 +57,7 @@ To move a hydrogen, write it out in the SMILES, such as `[H]CC(C)Br`, so that it
 | Use a white background | `theme="light"` |
 | Use organic line drawings | `carbons="lines"` (`"ends"` writes out CH₃ groups, `"all"` writes every carbon) |
 | Label R, S, E and Z | `show_stereo=True` |
+| Label metal oxidation states | `show_oxidation=True` |
 | Show every lone pair, or none | `lone_pairs="all"` or `"none"` |
 | Change the pace | `speed=1.5` |
 | Flip an arrow's curve | `rxn.arrow(..., bend="left")` or `"right"` |
@@ -134,6 +135,39 @@ pair. A new stereocenter from a radical is left open, because a radical can reac
 `examples/radical_bromination.py`, `radical_addition.py`, `radical_cyclization.py` and
 `radical_polymerization.py` show these.
 
+## Metal-catalyzed reactions
+
+Write the metal in square brackets and the ligands that only watch as a short label:
+
+```python
+rxn = Reaction("[Pd]", "Brc1ccccc1", ligands={"Pd1": "L2"})
+rxn.arrow("Pd1 lone pair", "Pd1-C1")      # oxidative addition
+rxn.arrow("C1-Br1 bond", "Pd1-Br1")
+print(rxn.oxidation_states)               # [{'Pd1': 0}, {'Pd1': 2}]
+```
+
+| Step | Arrows |
+| --- | --- |
+| Oxidative addition | `"Pd1 lone pair"` to `"Pd1-C1"`, and `"C1-Br1"` to `"Pd1-Br1"` |
+| Transmetalation | `"C2-B1"` to `"C2-Pd1"`, and `"Pd1-Br1"` to `"Br1"` |
+| Migratory insertion | `"C3=C4"` to `"C4-Pd1"`, and `"C1-Pd1"` to `"C1-C3"` |
+| Beta-hydride elimination | `"C3-H1"` to `"H1-Pd1"`, and `"C4-Pd1"` to `"C3-C4"` |
+| Reductive elimination | `"Pd1-C1"` to `"C1-C2"`, and `"Pd1-C2"` to `"Pd1"` |
+
+- **Electrons:** a transition metal can hold up to 18 electrons. Only the pairs that move are drawn.
+  Ligands written as a label are not counted.
+- **Oxidation states:** metal-carbon double bonds (carbenes) count as neutral, so a Grubbs catalyst
+  is Ru(II).
+- **Ligands drawn in full:** write `CP(C)(C)->[Pd]`, where the arrow means the ligand lends both
+  electrons. Large ligands crowd the picture, so a label usually looks better.
+- **Stereochemistry:** insertion adds to one face, beta-hydride elimination takes H from the same
+  side as the metal, and transmetalation and reductive elimination keep the arrangement at carbon.
+  Oxidative addition inverts if the leaving group's arrow goes to the leaving group (`"C1-Br1"` to
+  `"Br1"`), and keeps the arrangement if it goes to the metal.
+- **Which hydrogen:** if a CH2 has two hydrogens written out, the one you remove can decide E or Z.
+
+`examples/suzuki.py`, `heck.py`, `buchwald_hartwig.py` and `metathesis.py` show these.
+
 ## What is chemistry and what is illustration
 
 - **Checked:** charge and electrons are conserved, and a step that gives an atom too many
@@ -151,6 +185,8 @@ pair. A new stereocenter from a radical is left open, because a radical can reac
   its new stereocenters are left open.
 - Chair cyclohexanes, Newman projections and Fischer projections.
 - Single-electron transfer from a metal or a lone pair, as in the Birch reduction.
+- Alkenes or rings bound side-on to a metal (pi complexes), and the shapes of metal complexes.
+- Catalytic cycles drawn as a circle. The steps play one after another.
 - Energy diagrams, reagents over an arrow, and 3D.
 
 ## Development

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from itertools import combinations
+from itertools import combinations, product
 
 import numpy as np
 from rdkit import Chem
@@ -20,6 +20,7 @@ from .model import (
     bond_key,
     chain,
     closures,
+    is_metal,
     with_likely_sides,
 )
 
@@ -196,6 +197,7 @@ def place(
             _curl(state, xy, path, closes)
             if closes:
                 _turn_out_leaving_groups(state, step, xy, path)
+                _make_room(state, xy, atoms, path)
             centred = xy[atoms] - xy[atoms].mean(axis=0)
             if old is not None:
                 middle = old[atoms].mean(axis=0)
@@ -230,6 +232,8 @@ def place(
             fixed, moving, mover = donor, acceptor, fa
         turn(mover, moving, _approach(state, step, moving, xy, story), way + math.pi)
         xy[solid[mover]] += xy[fixed] + APPROACH * unit(way) - xy[moving]
+        settled = [a for f in placed - {mover} | {home[fixed]} for a in solid[f]]
+        xy[solid[mover]] = _clear_of(xy, settled, solid[mover], fixed, moving)
         placed |= {fd, fa}
         merged = next(g for g in groups if fd in g) | next(g for g in groups if fa in g)
         groups = [g for g in groups if not g & merged] + [merged]
@@ -247,6 +251,8 @@ def place(
             if edge is not None:
                 xy[atoms, 0] += edge + CLEARANCE + 0.4 - xy[atoms, 0].min()
             edge = xy[atoms, 0].max()
+    if before is not None:
+        _keep_rings_facing(state, step, xy, before[:, :2])
     _separate(xy, members)
 
     out = np.zeros((len(state.atoms), 3))
@@ -258,6 +264,29 @@ def place(
     middle = (out[:, :2].max(axis=0) + out[:, :2].min(axis=0)) / 2
     out[:, :2] -= middle
     return out
+
+
+def _clear_of(
+    xy: np.ndarray, settled: list[int], mover: list[int], fixed: int, moving: int
+) -> np.ndarray:
+    """Where to put a molecule that comes in to bond, so that the rest of it has room.
+
+    It may come in from up to 60 degrees to one side, stop a little short, and be either way up.
+    """
+    way = angle_of(xy[moving] - xy[fixed])
+    bonding = np.array([[a == fixed and b == moving for b in mover] for a in settled])
+    best, least = xy[mover], math.inf
+    for lean, back in product((0, 30, -30, 60, -60), (0.0, 0.4, 0.8)):
+        turned = (xy[mover] - xy[fixed]) @ rotation(math.radians(lean)).T
+        along = unit(way + math.radians(lean))
+        for shape in (turned, 2 * np.outer(turned @ along, along) - turned):
+            spots = shape + back * along + xy[fixed]
+            gaps = np.linalg.norm(xy[settled][:, None] - spots[None], axis=2)
+            tight = np.maximum(CLEARANCE - gaps, 0.0)[~bonding]
+            cost = float(np.sum(tight**2)) + abs(lean) / 300 + back / 4
+            if cost < least - 1e-6:
+                best, least = spots, cost
+    return best
 
 
 def _all_in(groups: list[list[int]], atoms: list[int]) -> bool:
@@ -288,6 +317,9 @@ def _curl(state: State, xy: np.ndarray, path: list[int], closes: bool) -> None:
         along, off = xy[path[j]] - xy[path[i]], xy[path[k]] - xy[path[i]]
         return float(along[0] * off[1] - along[1] * off[0])
 
+    if closes:
+        for one, centre, two in zip(path, path[1:], path[2:]):
+            _make_neighbours(state, xy, one, centre, two)
     for i in range(1, len(path) - 2):
         a, b = path[i], path[i + 1]
         far = _branch(state, b, a)
@@ -331,6 +363,31 @@ def _curl(state: State, xy: np.ndarray, path: list[int], closes: bool) -> None:
         whole = sorted(next(f for f in state.fragments() if path[0] in f))
         by = round(across / (math.pi / 2)) * (math.pi / 2) - across
         xy[whole] = (xy[whole] - xy[path[0]]) @ rotation(by).T + xy[path[0]]
+
+
+def _make_neighbours(state: State, xy: np.ndarray, one: int, centre: int, two: int) -> None:
+    """Bring two groups that are about to bond side by side on the atom they share."""
+
+    def way(n: int) -> float:
+        return angle_of(xy[n] - xy[centre])
+
+    around = state.neighbours(centre)
+    free = {n: _branch(state, n, centre) for n in around}
+    if gap(way(one), way(two)) < 2.2 or free[two] is None:
+        return
+
+    def swing(n: int, by: float) -> None:
+        moved = sorted(free[n])
+        xy[moved] = (xy[moved] - xy[centre]) @ rotation(by).T + xy[centre]
+
+    others = [n for n in around if n not in (one, two) and free[n] is not None]
+    if others:
+        near = min(others, key=lambda n: gap(way(n), way(one)))
+        by = way(near) - way(two)
+        swing(two, by)
+        swing(near, -by)
+    elif len(around) == 2 and is_metal(state.atoms[centre].symbol):
+        swing(two, math.radians(60))
 
 
 def _turn_out_leaving_groups(
@@ -498,6 +555,7 @@ def _least_motion(mol: Chem.Mol, flat: np.ndarray, old: np.ndarray) -> np.ndarra
         return out
 
     right = arrangement(flat)
+    rings = [list(ring) for ring in mol.GetRingInfo().AtomRings()]
 
     def cost(xy: np.ndarray) -> float:
         if arrangement(xy) != right:
@@ -505,7 +563,9 @@ def _least_motion(mol: Chem.Mol, flat: np.ndarray, old: np.ndarray) -> np.ndarra
         apart = np.linalg.norm(xy[:, None] - xy[None], axis=2)
         if loose.any() and apart[loose].min() < 0.6:
             return math.inf
-        return float(np.sum((_aligned(xy, old) - old) ** 2))
+        moved = _aligned(xy, old)
+        over = sum(_turned_over(old[ring], moved[ring]) for ring in rings)
+        return float(np.sum((moved - old) ** 2)) + 8 * over
 
     best = cost(flat)
     for _ in range(10):
@@ -667,67 +727,195 @@ def _tuck_in(state: State, centre: int, hydrogen: int, out: Positions, story: St
     out[hydrogen, :2] = out[centre, :2] + middle + 0.42 * along
 
 
-def detours(state: State, start: Positions, end: Positions) -> dict[int, np.ndarray]:
-    """Sideways swings that keep molecules from passing through each other.
+class Motion:
+    """Positions part-way through a step.
 
-    Maps the first atom of a molecule to how far it swings out halfway through the step.
+    Rings turn rather than get squashed, bonds swing round at their own length, and molecules
+    steer clear of each other.
     """
-    groups = state.fragments()
-    times = np.linspace(0, 1, 21)
-    plain = [between(state, start, end, t)[:, :2] for t in times]
-    found: dict[int, np.ndarray] = {}
 
-    def clash(a: list[int], b: list[int]) -> float:
-        """How far two molecules run into each other, beyond how they start and finish."""
-        swing = found.get(a[0], np.zeros(2)) - found.get(b[0], np.zeros(2))
-        gaps = []
-        for t, xy in zip(times, plain):
-            way = xy[a][:, None] - xy[b][None] + math.sin(math.pi * t) * swing
-            gaps.append(float(np.linalg.norm(way, axis=2).min()))
-        return max(min(1.1, gaps[0], gaps[-1]) - min(gaps), 0.0)
+    def __init__(self, state: State, start: Positions, end: Positions) -> None:
+        """``state`` is the one after the step."""
+        self.start, self.end = np.array(start), np.array(end)
+        self.groups = state.fragments()
+        self.plans = {atoms[0]: self._plan(state, atoms) for atoms in self.groups}
+        self.swings: dict[int, np.ndarray] = {}
+        self.swings = self._detours()
 
-    # The molecule with fewer atoms makes way.
-    for mover in sorted(groups, key=len):
-        others = [g for g in groups if g is not mover]
-        if sum(clash(mover, g) for g in others) < 0.2:
-            continue
-        way = end[mover, :2].mean(axis=0) - start[mover, :2].mean(axis=0)
-        if np.linalg.norm(way) < 0.3:
-            continue
-        across = np.array([-way[1], way[0]]) / np.linalg.norm(way)
-        if across[1] < 0:
-            across = -across
+    def at(self, t: float) -> Positions:
+        out = self.start * (1 - t) + self.end * t
+        for atoms in self.groups:
+            goal = out[atoms, :2].mean(axis=0)
+            swing = self.swings.get(atoms[0])
+            if swing is not None:
+                goal = goal + math.sin(math.pi * t) * swing
+            for link, piece, angle in self.plans[atoms[0]]:
+                p, q = self.start[piece, :2], self.end[piece, :2]
+                if link:
+                    a, b, turn = link
+                    way = self.start[b, :2] - self.start[a, :2]
+                    far = np.linalg.norm(self.end[b, :2] - self.end[a, :2])
+                    near = max(float(np.linalg.norm(way)), 1e-6)
+                    anchor = out[a, :2] + rotation(turn * t) @ way * (1 + t * (far / near - 1))
+                    p, q = p - self.start[b, :2], q - self.end[b, :2]
+                else:
+                    anchor = goal
+                    p, q = p - p.mean(axis=0), q - q.mean(axis=0)
+                local = (1 - t) * p + t * (q @ rotation(-angle).T)
+                out[piece, :2] = local @ rotation(angle * t).T + anchor
+            out[atoms, :2] += goal - out[atoms, :2].mean(axis=0)
+        return out
 
-        def cost(size: float, mover=mover, across=across, others=others) -> float:
-            found[mover[0]] = size * across
-            return sum(clash(mover, g) for g in others) + 0.02 * abs(size)
+    def _plan(self, state: State, atoms: list[int]) -> list[tuple]:
+        """(bond to swing round, the atoms it carries as one piece, how far they turn).
 
-        sizes = [0.0, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5]
-        found[mover[0]] = min(sizes, key=cost) * across
-    return {atom: swing for atom, swing in found.items() if swing.any()}
+        Pieces are single atoms and ring systems, listed from the middle of the molecule out.
+        """
+
+        def turn(p: np.ndarray, q: np.ndarray, like: float) -> float:
+            """The angle from ``p`` to ``q``, going round the same way as ``like``."""
+            if len(p) > 1:
+                p, q = p - p.mean(axis=0), q - q.mean(axis=0)
+            angle = math.atan2(
+                float(np.sum(p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0])), float(np.sum(p * q))
+            )
+            return angle + 2 * math.pi * round((like - angle) / (2 * math.pi))
+
+        start, end = self.start[:, :2], self.end[:, :2]
+        pieces = _pieces(state, atoms)
+        whole = turn(start[atoms], end[atoms], 0.0) if len(atoms) > 1 else 0.0
+        first = max(pieces, key=len)
+        plan = [(None, first, turn(start[first], end[first], whole) if len(first) > 1 else whole)]
+        done = set(first)
+        for _, piece, angle in plan:  # grows as it goes
+            for a in piece:
+                for b in state.neighbours(a):
+                    if b in done:
+                        continue
+                    carried = next(p for p in pieces if b in p)
+                    by = turn(start[[b]] - start[[a]], end[[b]] - end[[a]], angle)
+                    own = turn(start[carried], end[carried], by) if len(carried) > 1 else by
+                    plan.append(((a, b, by), carried, own))
+                    done |= set(carried)
+        return plan
+
+    def _detours(self) -> dict[int, np.ndarray]:
+        """How far each molecule swings out halfway, by its first atom."""
+        times = np.linspace(0, 1, 21)
+        plain = [self.at(t)[:, :2] for t in times]
+        found: dict[int, np.ndarray] = {}
+
+        def clash(a: list[int], b: list[int]) -> float:
+            """How far two molecules run into each other, beyond how they start and finish."""
+            swing = found.get(a[0], np.zeros(2)) - found.get(b[0], np.zeros(2))
+            gaps = []
+            for t, xy in zip(times, plain):
+                way = xy[a][:, None] - xy[b][None] + math.sin(math.pi * t) * swing
+                gaps.append(float(np.linalg.norm(way, axis=2).min()))
+            return max(min(1.1, gaps[0], gaps[-1]) - min(gaps), 0.0)
+
+        # The molecule with fewer atoms makes way.
+        for mover in sorted(self.groups, key=len):
+            others = [g for g in self.groups if g is not mover]
+            if sum(clash(mover, g) for g in others) < 0.2:
+                continue
+            way = self.end[mover, :2].mean(axis=0) - self.start[mover, :2].mean(axis=0)
+            if np.linalg.norm(way) < 0.3:
+                continue
+            across = np.array([-way[1], way[0]]) / np.linalg.norm(way)
+            if across[1] < 0:
+                across = -across
+
+            def cost(size: float, mover=mover, across=across, others=others) -> float:
+                found[mover[0]] = size * across
+                return sum(clash(mover, g) for g in others) + 0.02 * abs(size)
+
+            sizes = [0.0, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5]
+            found[mover[0]] = min(sizes, key=cost) * across
+        return {atom: swing for atom, swing in found.items() if swing.any()}
 
 
-def between(
-    state: State,
-    start: Positions,
-    end: Positions,
-    t: float,
-    swings: dict[int, np.ndarray] | None = None,
-) -> Positions:
-    """Positions part-way through a step, turning each molecule rather than squashing it."""
-    out = np.array(start) * (1 - t) + np.array(end) * t
+def _pieces(state: State, atoms: list[int]) -> list[list[int]]:
+    """The parts of a molecule that move as one: ring systems, and every other atom alone."""
+    ringed = {key for key in state.bonds if key[0] in atoms and _branch(state, *key) is None}
+    left, found = set(atoms), []
+    while left:
+        stack = [min(left)]
+        piece = set(stack)
+        while stack:
+            atom = stack.pop()
+            for n in state.neighbours(atom):
+                if n not in piece and bond_key(atom, n) in ringed:
+                    piece.add(n)
+                    stack.append(n)
+        left -= piece
+        found.append(sorted(piece))
+    return found
+
+
+def _turned_over(old: np.ndarray, new: np.ndarray) -> bool:
+    """Whether a ring faces the other way, as if it had been picked up and flipped."""
+    return float(np.linalg.det((old - old.mean(axis=0)).T @ (new - new.mean(axis=0)))) < -1e-6
+
+
+def _keep_rings_facing(state: State, step: Step | None, xy: np.ndarray, before: np.ndarray) -> None:
+    """Undo flips of rings where the drawing allows it, since a flip looks like a squash."""
+    held = [a for pair in (step.new_bonds(state) if step else []) for a in pair]
     for atoms in state.fragments():
-        swing = math.sin(math.pi * t) * (swings or {}).get(atoms[0], np.zeros(2))
-        if len(atoms) < 2:
-            out[atoms, :2] += swing
-            continue
-        p, q = start[atoms, :2], end[atoms, :2]
-        cp, cq = p.mean(axis=0), q.mean(axis=0)
-        p, q = p - cp, q - cq
-        angle = math.atan2(
-            float(np.sum(p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0])), float(np.sum(p * q))
-        )
-        local = (1 - t) * p + t * (q @ rotation(-angle).T)
-        middle = (1 - t) * cp + t * cq + swing
-        out[atoms, :2] = local @ rotation(angle * t).T + middle
-    return out
+        for piece in _pieces(state, atoms):
+            if len(piece) < 3 or not _turned_over(before[piece], xy[piece]):
+                continue
+            for b in piece:
+                for a in state.neighbours(b):
+                    far = None if a in piece else _branch(state, b, a)
+                    if far is None or not _turned_over(before[piece], xy[piece]):
+                        continue
+                    trial, moved = xy.copy(), sorted(far)
+                    trial[moved] = _mirrored(xy[moved], xy[a], xy[b])
+                    if np.abs(trial[held] - xy[held]).max(initial=0) < 0.1 and (
+                        _crowding(state, trial) <= _crowding(state, xy) + 0.01
+                    ):
+                        xy[:] = trial
+
+
+def _crowding(state: State, xy: np.ndarray, atoms: list[int] | None = None) -> float:
+    """How much atoms that are not bonded sit on top of each other."""
+    atoms = list(range(len(xy))) if atoms is None else atoms
+    apart = np.linalg.norm(xy[atoms][:, None] - xy[atoms][None], axis=2)
+    index = {a: i for i, a in enumerate(atoms)}
+    for a, b in state.bonds:
+        if a in index and b in index:
+            apart[index[a], index[b]] = apart[index[b], index[a]] = 9.0
+    np.fill_diagonal(apart, 9.0)
+    return float(np.sum(np.maximum(0.9 - apart, 0.0) ** 2))
+
+
+def _make_room(state: State, xy: np.ndarray, atoms: list[int], path: list[int]) -> None:
+    """Swap or flip side groups of a curled chain that landed on other atoms."""
+    double = {a for key, order in state.bonds.items() if order > 1 for a in key}
+    for _ in range(6):
+        now = _crowding(state, xy, atoms)
+        if now < 0.05:
+            return
+        trials = []
+        for centre in atoms:
+            free = {}
+            for n in state.neighbours(centre):
+                far = _branch(state, n, centre)
+                if n in atoms and far is not None and not far & set(path):
+                    free[n] = sorted(far & set(atoms))
+            for n, moved in free.items():
+                if state.bonds[bond_key(n, centre)] == 1 and len(moved) > 1:
+                    trial = xy.copy()
+                    trial[moved] = _mirrored(xy[moved], xy[centre], xy[n])
+                    trials.append(trial)
+            for a, b in combinations(free, 2) if centre not in double else ():
+                by = angle_of(xy[b] - xy[centre]) - angle_of(xy[a] - xy[centre])
+                trial = xy.copy()
+                for moved, turn in ((free[a], by), (free[b], -by)):
+                    trial[moved] = (xy[moved] - xy[centre]) @ rotation(turn).T + xy[centre]
+                trials.append(trial)
+        best = min(trials, key=lambda trial: _crowding(state, trial, atoms), default=None)
+        if best is None or _crowding(state, best, atoms) > now - 0.01:
+            return
+        xy[:] = best

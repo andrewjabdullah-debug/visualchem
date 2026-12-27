@@ -33,12 +33,14 @@ class Reaction:
         title: str | None = None,
         show_h: list[str] | str | None = None,
         result: str | None = None,
+        ligands: dict[str, str] | None = None,
     ) -> None:
         """
         reactants: SMILES text, one per molecule.
         title:     text shown at the top.
         show_h:    carbons (or other atoms) whose hydrogens are drawn out, such as "C1".
         result:    caption for the end of the animation.
+        ligands:   short names to write beside a metal, such as {"Pd1": "L2"}. They only watch.
         """
         self.reactants = list(reactants)
         self.title = title
@@ -46,6 +48,10 @@ class Reaction:
         self.result = result
         self._start = parse(self.reactants, self.show_h)
         self._steps = [Step()]
+        self.ligands = dict(ligands or {})
+        for name in self.ligands:
+            if len(read_place(self._start, name)) != 1:
+                raise ChemistryError(f"Ligands belong to one atom, not {name!r}.")
 
     # Describing the reaction
 
@@ -169,6 +175,14 @@ class Reaction:
         """
         return self.states[-1].also == "mirror image"
 
+    @property
+    def oxidation_states(self) -> list[dict[str, int]]:
+        """The oxidation state of each transition metal, before the first step and after each."""
+        return [
+            {self.atoms[metal]: value for metal, value in state.oxidation().items()}
+            for state in self.states
+        ]
+
     def positions(self) -> list[layout.Positions]:
         """Atom positions for each state, in bond lengths."""
         states, steps = self._solve()
@@ -227,6 +241,7 @@ class Reaction:
             "title": self.title,
             "show_h": self.show_h,
             "result": self.result,
+            "ligands": self.ligands,
             "steps": [
                 {
                     "caption": step.caption,
@@ -256,7 +271,8 @@ class Reaction:
                             "name": atom.name,
                             "symbol": atom.symbol,
                             "hydrogens": atom.hydrogens,
-                            "charge": state.charges[i],
+                            "charge": state.shown_charges[i],
+                            "oxidation": state.oxidation().get(i),
                             "lone_pairs": len(state.pairs_on(i)),
                             "unpaired": len(state.singles_on(i)),
                             "stereo": state.stereo().get((i,)),
@@ -292,6 +308,7 @@ class Reaction:
             title=data.get("title"),
             show_h=data.get("show_h"),
             result=data.get("result"),
+            ligands=data.get("ligands"),
         )
         for step in data["steps"]:
             rxn.step(step.get("caption"))

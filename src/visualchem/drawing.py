@@ -33,7 +33,7 @@ from manim import (
 
 from . import layout
 from .layout import angle_of, gap, most_open, unit
-from .model import Arrow, State, Step, bond_key
+from .model import Arrow, State, Step, bond_key, is_metal
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,7 @@ THEMES = {
         atoms={
             "O": "#FF6B63", "N": "#7AA2FF", "F": "#7EE0A3", "Cl": "#6FDB7C", "Br": "#F0915A",
             "I": "#C58BFF", "S": "#FFE066", "P": "#FFB057", "B": "#FFB3A7",
+            "metal": "#5FD6CF",
         },
     ),
     "light": Theme(
@@ -73,6 +74,7 @@ THEMES = {
         atoms={
             "O": "#D32F2F", "N": "#2F54D3", "F": "#1C8C4A", "Cl": "#1C8C3A", "Br": "#A8481A",
             "I": "#7B2FBF", "S": "#927200", "P": "#C26100", "B": "#B4574A",
+            "metal": "#0B7A75",
         },
     ),
 }  # fmt: skip
@@ -109,6 +111,20 @@ class _Dressing:
 def _loose(state: State, atom: int) -> list[int]:
     """The lone pairs and unpaired electrons on an atom."""
     return [*state.pairs_on(atom), *state.singles_on(atom)]
+
+
+def _roman(value: int) -> str:
+    numerals = ["0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
+    text = numerals[abs(value)] if abs(value) < len(numerals) else str(abs(value))
+    return f"\u2212{text}" if value < 0 else text
+
+
+def _ligand_text(ligands: str, hydrogens: int) -> tuple[str, str] | None:
+    """(letters, lowered ending) to write against an atom, such as ("L", "2") or ("H", "3")."""
+    if ligands:
+        letters = ligands.rstrip("0123456789n")
+        return (letters, ligands[len(letters) :]) if letters else (ligands, "")
+    return ("H", str(hydrogens) if hydrogens > 1 else "") if hydrogens else None
 
 
 class _Redraw(Animation):
@@ -154,6 +170,7 @@ class Mechanism:
         speed: float = 1.0,
         carbons: str = "ends",
         show_stereo: bool = False,
+        show_oxidation: bool = False,
     ) -> None:
         """
         carbons:    "lines" for organic line drawings, with carbons as bare corners and ends,
@@ -163,6 +180,7 @@ class Mechanism:
                     "none" hides them.
         speed:      2 plays twice as fast.
         show_stereo: write (R) or (S) beside stereocentres and (E) or (Z) beside double bonds.
+        show_oxidation: write the oxidation state beside transition metals, such as (II).
         """
         if lone_pairs not in ("reacting", "all", "none"):
             raise ValueError("lone_pairs must be 'reacting', 'all' or 'none'.")
@@ -177,15 +195,24 @@ class Mechanism:
         self.states, self.steps = reaction._solve()
         self.also = self.states[-1].also
         self.positions = reaction.positions()
-        self.swings = [
-            layout.detours(state, start, end)
+        self.motions = [
+            layout.Motion(state, start, end)
             for state, start, end in zip(self.states[1:], self.positions, self.positions[1:])
         ]
         story = layout.Story.of(self.states)
         self.wedges = [
             layout.wedges(state, where, story) for state, where in zip(self.states, self.positions)
         ]
+        # Small labels in brackets, by the atom or bond they belong to
         self.stereo = [state.stereo() if show_stereo else {} for state in self.states]
+        if show_oxidation:
+            for labels, state in zip(self.stereo, self.states):
+                labels |= {(m,): _roman(value) for m, value in state.oxidation().items()}
+        self.beside = {
+            i: _ligand_text(reaction.ligands.get(atom.name, ""), atom.hydrogens)
+            for i, atom in enumerate(self.states[0].atoms)
+        }
+        self.metals = {i for i, a in enumerate(self.states[0].atoms) if is_metal(a.symbol)}
 
         touched = {a for s in self.steps for w in s.arrows for a in (*w.source, *w.target)}
         everyone = set(range(len(self.states[0].atoms)))
@@ -233,7 +260,7 @@ class Mechanism:
             }
             later = self.steps[index + 1].arrows if index + 1 < len(self.steps) else []
             busy = {arrow.pair for arrow in later if len(arrow.source) == 1}
-            for atom in range(len(then.atoms)):
+            for atom in set(range(len(then.atoms))) - self.metals:
                 pairs = [p for p in _loose(then, atom) if p not in busy]
                 was = [came_from.get(p, old.pair_angle.get(p, 0.0)) for p in pairs]
                 spots = [new.pair_angle[p] for p in pairs]
@@ -257,7 +284,7 @@ class Mechanism:
         for i in range(len(state.atoms)):
             taken = [angle_of(xy[n] - xy[i]) for n in state.neighbours(i)]
             aimed = {p: a for p, (atom, a) in aims.items() if atom == i}
-            if state.atoms[i].hydrogens and i in self.labelled:
+            if self.beside[i] and i in self.labelled:
                 sides = [math.pi, 0.0, -math.pi / 2, math.pi / 2]
                 busy = [*taken, *aimed.values()]
                 side = max(
@@ -277,12 +304,12 @@ class Mechanism:
                     angle = min(clear, key=lambda d: gap(d, aim), default=most_open(taken, aim))
                 out.pair_angle[pair] = angle
                 taken.append(angle)
-            shown = i in self.show_pairs
+            shown = i in self.show_pairs and i not in self.metals
             for pair in _loose(state, i):
                 if pair not in aimed:
                     angle = most_open(taken, prefer=math.pi / 2)
                     out.pair_angle[pair] = angle
-                    if shown or pair in state.singles:
+                    if shown or (pair in state.singles and i not in self.metals):
                         taken.append(angle)
             out.charge_angle[i] = max(  # top right if there is room
                 layout.DIRECTIONS,
@@ -291,7 +318,7 @@ class Mechanism:
                     - 0.02 * gap(c, math.pi / 4)
                 ),
             )
-            if state.charges[i]:
+            if state.shown_charges[i]:
                 taken.append(out.charge_angle[i])
             if (i,) in labels:
                 out.label_at[(i,)] = self._label_spot(xy, xy[i], taken, i in self.labelled)
@@ -340,7 +367,8 @@ class Mechanism:
         return np.array([point[0] * self.scale, point[1] * self.scale - 0.1, 0.0])
 
     def _color(self, symbol: str) -> str:
-        return self.theme.atoms.get(symbol, self.theme.ink)
+        kind = "metal" if is_metal(symbol) else symbol
+        return self.theme.atoms.get(kind, self.theme.ink)
 
     def _dots(self, point: np.ndarray, angle: float, opacity: float, single: bool) -> VGroup:
         """Two dots for a pair of electrons, or one larger dot for an unpaired electron."""
@@ -480,7 +508,7 @@ class Mechanism:
         start, finish = self.positions[index], self.positions[min(index + 1, last)]
         where = np.array(start)
         if t:
-            where = layout.between(then, start, finish, smooth(t), self.swings[index])
+            where = self.motions[index].at(smooth(t))
         flow = _ramp(t, 0.10, 0.75)  # how far the electrons have moved
 
         group = VGroup()
@@ -498,7 +526,7 @@ class Mechanism:
             color = self._color(atom.symbol)
             letter = self._text(atom.symbol, CAP * self.scale, color)
             group.add(letter.move_to(self._at(where[i])))
-            if atom.hydrogens:
+            if self.beside[i]:
                 a, b = old.h_side[i], new.h_side[i]
                 if not t or np.allclose(a, b):
                     sides = [(a, 1.0)]
@@ -506,13 +534,14 @@ class Mechanism:
                     sides = [(a, 1 - _ramp(t, 0.3, 0.5)), (b, _ramp(t, 0.5, 0.7))]
                 for side, opacity in sides:
                     if opacity > 0.01:
-                        made = self._hydrogens(letter, atom.hydrogens, side, color)
+                        made = self._attached(letter, self.beside[i], side, color)
                         group.add(made.set_opacity(opacity))
 
         self._add_pairs(group, now, then, old, new, where, t, flow, index)
+        charges_now, charges_then = now.shown_charges, then.shown_charges
 
         for i in range(len(now.atoms)):
-            q0, q1 = now.charges[i], then.charges[i]
+            q0, q1 = charges_now[i], charges_then[i]
             if not t or q0 == q1:
                 shown = [(q0, 1.0)]
             else:
@@ -561,11 +590,14 @@ class Mechanism:
                     made = self._text(f"({label})", 0.22 * self.scale, self.theme.stereo)
                     group.add(made.move_to(self._at(middle + spot)).set_opacity(opacity))
 
-    def _hydrogens(self, letter: VMobject, count: int, side: np.ndarray, color: str) -> VGroup:
-        h = self._text("H", CAP * self.scale, color)
+    def _attached(
+        self, letter: VMobject, text: tuple[str, str], side: np.ndarray, color: str
+    ) -> VGroup:
+        """What is written against an atom: its hydrogens (H3) or its ligands (L2)."""
+        h = self._text(text[0], CAP * self.scale, color)
         bits = VGroup(h)
-        if count > 1:
-            digit = self._text(str(count), CAP * 0.62 * self.scale, color)
+        if text[1]:
+            digit = self._text(text[1], CAP * 0.62 * self.scale, color)
             digit.move_to(h.get_corner(DOWN + np.array([1.0, 0, 0])))
             bits.add(digit.shift([digit.width / 2 + 0.03 * self.scale, 0, 0]))
         x = (letter.width + bits.width) / 2 + 0.05 * self.scale
@@ -603,6 +635,9 @@ class Mechanism:
             here, there = old_owner.get(pair), new_owner.get(pair)
             atom = here if here is not None else there
             single = pair in now.singles or pair in then.singles
+            if atom in self.metals:
+                self._add_metal_pair(group, pair, atom, bond_of, now, old, new, where, t, index)
+                continue
             if atom not in self.show_pairs and not single:
                 continue
             if here is not None and there is not None:
@@ -627,6 +662,32 @@ class Mechanism:
             if opacity > 0.01:
                 group.add(self._dots(point, angle, opacity, single))
 
+    def _add_metal_pair(self, group, pair, atom, bond_of, now, old, new, where, t, index) -> None:
+        """A metal has many electrons of its own, so only the ones that move are drawn."""
+
+        def starts(step: int) -> bool:
+            arrows = self.steps[step].arrows if step < len(self.steps) else []
+            return any(a.pair == pair and len(a.source) == 1 for a in arrows)
+
+        flow = _ramp(t, 0.10, 0.75)
+        look = new if t and not starts(index) else old
+        home = self._pair_point(atom, now, look.pair_angle.get(pair, 0.0), where)
+        point, opacity = home, 0.0
+        if starts(index):
+            middle = where[list(bond_of[pair]), :2].mean(axis=0) if t else home
+            point = _around(where[atom, :2], home, middle, flow) if t else home
+            opacity = 1 - _ramp(t, 0.5, 0.75)
+        elif pair in bond_of:
+            middle = where[list(bond_of[pair]), :2].mean(axis=0)
+            point = _around(where[atom, :2], middle, home, flow)
+            opacity = _ramp(t, 0.1, 0.3) * (1 if starts(index + 1) else 1 - _ramp(t, 0.8, 1.0))
+        elif t and starts(index + 1):
+            opacity = _ramp(t, 0.7, 1.0)
+        if opacity > 0.01:
+            single = pair in now.singles or pair in self.states[index + bool(t)].singles
+            angle = angle_of(point - where[atom, :2])
+            group.add(self._dots(point, angle, opacity, single))
+
     # Curved arrows
 
     def _arrow_paths(self, index: int) -> list[np.ndarray]:
@@ -637,15 +698,16 @@ class Mechanism:
         blocks += [
             (self._pair_point(atom, state, look.pair_angle[p], where), {("pair", p)})
             for p, atom in state.lone_pairs.items()
-            if atom in self.show_pairs
+            if atom in self.show_pairs and atom not in self.metals
         ]
         blocks += [
             (self._pair_point(atom, state, look.pair_angle[e], where, True), {("pair", e)})
             for e, atom in state.singles.items()
+            if atom not in self.metals
         ]
         blocks += [
             (xy[i] + 0.5 * unit(look.charge_angle[i]), {("charge", i)})
-            for i, q in enumerate(state.charges)
+            for i, q in enumerate(state.shown_charges)
             if q
         ]
         blocks += [

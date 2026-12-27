@@ -106,9 +106,9 @@ def test_molecules_do_not_pass_through_each_other(build):
     rxn = build()
     where = rxn.positions()
     for state, start, end in zip(rxn.states[1:], where, where[1:]):
-        swings = layout.detours(state, start, end)
+        motion = layout.Motion(state, start, end)
         for t in np.linspace(0, 1, 15):
-            xy = layout.between(state, start, end, t, swings)[:, :2]
+            xy = motion.at(t)[:, :2]
             groups = state.fragments()
             for i, a in enumerate(groups):
                 for b in groups[i + 1 :]:

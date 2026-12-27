@@ -29,6 +29,15 @@ def bond_key(a: int, b: int) -> tuple[int, int]:
     return (a, b) if a < b else (b, a)
 
 
+# Atomic numbers of the transition metals
+_D_BLOCK = {*range(21, 31), *range(39, 49), *range(72, 81)}
+
+
+def is_metal(symbol: str) -> bool:
+    """Whether an element is a transition metal."""
+    return Chem.GetPeriodicTable().GetAtomicNumber(symbol) in _D_BLOCK
+
+
 UNDRAWN = -1  # stands for a hydrogen or lone pair that is not an atom of its own
 
 
@@ -75,6 +84,54 @@ class State:
         paired = 2 * (shared + self.atoms[atom].hydrogens + len(self.pairs_on(atom)))
         return paired + len(self.singles_on(atom))
 
+    def dative(self) -> dict[tuple[int, int], int]:
+        """Bonds in which a neutral ligand, such as a phosphine, lends a metal both electrons.
+
+        Maps (ligand atom, metal) to the atom that carries the + this leaves behind, which is
+        the ligand atom itself except in CO. Counted as an ordinary bond, such a bond puts a +
+        on the ligand and a - on the metal. Chemists write neither.
+        """
+        found = {}
+        for key, order in self.bonds.items():
+            for ligand, metal in (key, key[::-1]):
+                if order != 1 or not is_metal(self.atoms[metal].symbol):
+                    continue
+                if is_metal(self.atoms[ligand].symbol) or any(d == ligand for d, _ in found):
+                    continue
+                far = [n for n in self.neighbours(ligand) if self.bonds[bond_key(n, ligand)] == 3]
+                if self.charges[ligand] > 0:
+                    found[ligand, metal] = ligand
+                elif self.atoms[ligand].symbol == "C" and far and self.charges[far[0]] > 0:
+                    found[ligand, metal] = far[0]
+        return found
+
+    @property
+    def shown_charges(self) -> tuple[int, ...]:
+        """Charges as chemists write them, with neutral ligands left neutral."""
+        charges = list(self.charges)
+        for (_, metal), positive in self.dative().items():
+            charges[positive] -= 1
+            charges[metal] += 1
+        return tuple(charges)
+
+    def oxidation(self) -> dict[int, int]:
+        """The oxidation state of each transition metal.
+
+        Every bonded group takes its electrons with it, except neutral ligands, other metals,
+        and a carbene (M=C), which is counted as neutral, as is usual for Grubbs catalysts.
+        """
+        found = {}
+        lent = self.dative()
+        for metal, atom in enumerate(self.atoms):
+            if not is_metal(atom.symbol):
+                continue
+            found[metal] = self.shown_charges[metal] + atom.hydrogens
+            for n, order in _orders(self, metal).items():
+                carbene = self.atoms[n].symbol == "C" and order == 2
+                if (n, metal) not in lent and not is_metal(self.atoms[n].symbol) and not carbene:
+                    found[metal] += order
+        return found
+
     def fragments(self) -> list[list[int]]:
         seen: set[int] = set()
         found = []
@@ -106,8 +163,15 @@ class State:
             rd.SetNoImplicit(True)
             mol.AddAtom(rd)
         kinds = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE}
+        lent = {bond_key(*ends): ends for ends in self.dative()}
         for (a, b), order in self.bonds.items():
-            if a in index and b in index:
+            if a in index and b in index and (a, b) in lent:
+                ligand, metal = lent[a, b]
+                mol.AddBond(index[ligand], index[metal], Chem.BondType.DATIVE)
+                for atom, shift in ((ligand, -1), (metal, 1)):
+                    rd = mol.GetAtomWithIdx(index[atom])
+                    rd.SetFormalCharge(rd.GetFormalCharge() + shift)
+            elif a in index and b in index:
                 mol.AddBond(index[a], index[b], kinds[order])
         for centre, wanted in self.handed.items():
             if centre in index:
@@ -293,9 +357,14 @@ def parse(smiles: list[str], show_h: list[str] | str | None = None) -> State:
         i, symbol = rd.GetIdx(), rd.GetSymbol()
         hydrogens = rd.GetTotalNumHs()
         shared = hydrogens + sum(int(b.GetBondTypeAsDouble()) for b in rd.GetBonds())
-        unshared = table.GetNOuterElecs(rd.GetAtomicNum()) - rd.GetFormalCharge() - shared
+        # A dative bond ("->") is stored as an ordinary bond with + and -. See State.dative.
+        charge = rd.GetFormalCharge()
+        for bond in rd.GetBonds():
+            if bond.GetBondType() == Chem.BondType.DATIVE:
+                charge += 1 if bond.GetBeginAtomIdx() == i else -1
+        unshared = table.GetNOuterElecs(rd.GetAtomicNum()) - charge - shared
         atoms.append(Atom(symbol, names[i], hydrogens))
-        charges.append(rd.GetFormalCharge())
+        charges.append(charge)
         for _ in range(max(unshared, 0) // 2):
             lone_pairs[len(lone_pairs) + len(singles)] = i
         # SMILES cannot say whether two electrons on one atom, as in a carbene, are paired.
@@ -493,12 +562,16 @@ def _carry_handedness(
             continue  # it became flat, or lost a group, so the arrangement is gone
         swapped = tuple(gained[0] if n == lost[0] else n for n in around)
         # A group that shifts with its bonding electrons keeps its arrangement.
+        # So does one that swaps partners with the two of them joined, as when a metal lets go
+        # of two groups that bond to each other.
         # Otherwise the new bond forms behind the one that breaks, which inverts it.
         migrates = any(
             len(a.source) == 2 and a.new_bond() == (centre, gained[0]) and lost[0] in a.source
             for a in arrows
         )
-        kept[centre] = swapped if migrates else mirror(swapped)
+        partners = bond_key(lost[0], gained[0])
+        joined = partners in before.bonds or partners in after.bonds
+        kept[centre] = swapped if migrates or joined else mirror(swapped)
     return kept
 
 
@@ -518,12 +591,16 @@ def _carry_sides(before: State, after: State) -> dict[tuple[int, int], tuple[int
         lost = [set(before.neighbours(x)) - set(after.neighbours(x)) for x in key]
         if len(lost[0]) != 1 or len(lost[1]) != 1:
             continue
-        # Both leaving groups are lost at once, so they were on opposite sides (anti).
-        high_a = _above(before.handed[a], b, lost[0].pop(), up=1.0, facing=1.0)
-        high_b = _above(before.handed[b], a, lost[1].pop(), up=-1.0, facing=-1.0)
+        # Both leaving groups are lost at once, so they were on opposite sides (anti), unless
+        # they leave together, as H and a metal do. Then they were on the same side (syn).
+        gone_a, gone_b = lost[0].pop(), lost[1].pop()
+        home = {atom: f for f, atoms in enumerate(after.fragments()) for atom in atoms}
+        syn = home[gone_a] == home[gone_b] != home[a]
+        high_a = _above(before.handed[a], b, gone_a, up=1.0, facing=1.0)
+        high_b = _above(before.handed[b], a, gone_b, up=-1.0, facing=-1.0)
         near_a = next(n for n in after.neighbours(a) if n != b)
         near_b = next(n for n in after.neighbours(b) if n != a)
-        kept[key] = (near_a, near_b, (near_a == high_a) == (near_b == high_b))
+        kept[key] = (near_a, near_b, ((near_a == high_a) == (near_b == high_b)) != syn)
     return kept
 
 
@@ -568,7 +645,9 @@ def _added_together(before: State, after: State, step: Step) -> list[State]:
         one, two = closure.one, closure.two
         if len(one) < len(two):
             one, two = two, one
-        exo_first = bool(step.approach and step.approach[0] == "exo")
+        # The endo rule is about dienes. When two double bonds close a ring of four, as in
+        # metathesis, the groups stay apart instead.
+        exo_first = step.approach[0] == "exo" if step.approach else len(one) == 2
         group = step.approach[1] if step.approach else None
         ways = []
         for exo in (exo_first, not exo_first):
@@ -664,8 +743,10 @@ def _other_groups(state: State, atom: int, partner: int) -> list[int]:
 
 
 def _is_centre(state: State, atom: int) -> bool:
-    return atom not in state.handed and (
-        len(state.neighbours(atom)) + min(state.atoms[atom].hydrogens, 1) == 4
+    return (
+        atom not in state.handed
+        and not is_metal(state.atoms[atom].symbol)
+        and (len(state.neighbours(atom)) + min(state.atoms[atom].hydrogens, 1) == 4)
     )
 
 
@@ -803,7 +884,7 @@ def with_likely_sides(state: State) -> State:
 
 def _check(state: State) -> None:
     for i, atom in enumerate(state.atoms):
-        limit = _LIMITS.get(atom.symbol, 12)
+        limit = 18 if is_metal(atom.symbol) else _LIMITS.get(atom.symbol, 12)
         count = state.electrons_around(i)
         if count > limit:
             raise ChemistryError(

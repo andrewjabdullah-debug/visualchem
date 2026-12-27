@@ -4,7 +4,7 @@ import pytest
 
 from visualchem import Reaction
 from visualchem.drawing import Mechanism
-from visualchem.layout import between
+from visualchem.layout import Motion
 
 
 @pytest.fixture
@@ -78,7 +78,7 @@ def test_rings_are_not_squashed_on_the_way():
     rxn.arrow("C5=O2", "O2")
     start, end = rxn.positions()
     ring = [rxn.atoms.index(f"C{n}") for n in range(6, 12)]
-    middle = between(rxn.states[1], start, end, 0.5)[ring]
+    middle = Motion(rxn.states[1], start, end).at(0.5)[ring]
     across = [np.linalg.norm(middle[i] - middle[i + 3]) for i in range(3)]
     assert min(across) > 1.8
 
