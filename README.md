@@ -3,6 +3,16 @@
 Animate organic reaction mechanisms with a few lines of Python. Built on [Manim](https://www.manim.community).
 This is designed for educators to demonstrate organic chemistry reactions easily. 
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/andrewjabdullah-debug/visualchem/main/docs/sn2_inversion.gif" width="49%" alt="SN2: hydroxide attacks 2-bromobutane, bromide leaves, and the stereocenter changes from S to R">
+  <img src="https://raw.githubusercontent.com/andrewjabdullah-debug/visualchem/main/docs/diels_alder.gif" width="49%" alt="Diels-Alder: cyclopentadiene and maleic anhydride join into a bridged ring, endo">
+  <img src="https://raw.githubusercontent.com/andrewjabdullah-debug/visualchem/main/docs/suzuki.gif" width="99%" alt="Suzuki coupling: palladium joins two benzene rings in three steps">
+</p>
+
+```
+pip install https://github.com/andrewjabdullah-debug/visualchem/archive/main.zip
+```
+
 ```python
 from visualchem import Reaction
 
@@ -21,13 +31,17 @@ lone pairs, lays out the molecules, and animates the electrons.
 
 You need Python 3.11 or newer. LaTeX is not needed.
 
-1. On Mac or Linux, install the drawing libraries Manim needs. Windows needs nothing extra.
-   - Mac: `brew install pkg-config cairo pango`
-   - Ubuntu or Debian: `sudo apt install build-essential python3-dev libcairo2-dev libpango1.0-dev`
-2. In this folder, run `pip install -e .`
-3. Try it: `python examples/sn2.py` saves `sn2.mp4`.
+- **Windows:** run the `pip install` command above.
+- **Mac:** run `brew install pkg-config cairo pango` first, then the command above.
+- **Ubuntu or Debian:** run
+  `sudo apt install build-essential python3-dev libcairo2-dev libpango1.0-dev` first, then the
+  command above.
 
-If step 2 fails, see [Manim's install guide](https://docs.manim.community/en/stable/installation.html).
+To try it, save the Python code above as `my_reaction.py` and run `python my_reaction.py`. It saves
+`sn2.mp4` in the same folder. The [examples folder](https://github.com/andrewjabdullah-debug/visualchem/tree/main/examples)
+has the code for the animations at the top and 16 more reactions.
+
+If the install fails, see [Manim's install guide](https://docs.manim.community/en/stable/installation.html).
 
 ## Make your own
 
@@ -207,9 +221,9 @@ reaction would really happen, how fast, or which of two possible products wins.
 
 ## Development
 
-`pip install -e ".[dev]"`, then `pytest`. The chemistry is in `model.py`, atom positions in
+Download the code, run `pip install -e ".[dev]"` in its folder, then `pytest`. The chemistry is in `model.py`, atom positions in
 `layout.py`, and everything that uses Manim in `drawing.py`.
 
 ## License
 
-[MIT](LICENSE). Anyone may use, change and share this, as long as they keep the copyright notice.
+[MIT](https://github.com/andrewjabdullah-debug/visualchem/blob/main/LICENSE). Anyone may use, change and share this, as long as they keep the copyright notice.
