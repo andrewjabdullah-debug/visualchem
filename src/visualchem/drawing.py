@@ -233,7 +233,8 @@ class Mechanism:
 
     def _needs_label(self, atom: int) -> bool:
         """Everything but carbon gets its symbol. For carbon it depends on the style."""
-        if self.carbons == "all" or self.states[0].atoms[atom].symbol != "C":
+        drawn = self.states[0].atoms[atom]
+        if self.carbons == "all" or drawn.symbol != "C" or drawn.isotope:
             return True
         for state in self.states:
             symbols = [state.atoms[n].symbol for n in state.neighbours(atom)]
@@ -524,7 +525,7 @@ class Mechanism:
             if i not in self.labelled:
                 continue
             color = self._color(atom.symbol)
-            letter = self._text(atom.symbol, CAP * self.scale, color)
+            letter = self._text(atom.label, CAP * self.scale, color)
             group.add(letter.move_to(self._at(where[i])))
             if self.beside[i]:
                 a, b = old.h_side[i], new.h_side[i]

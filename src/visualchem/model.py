@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
+from functools import reduce
 
 import numpy as np
 from rdkit import Chem
@@ -23,6 +24,15 @@ class Atom:
     symbol: str
     name: str  # unique within the reaction, such as "C1"
     hydrogens: int  # hydrogens written in the label rather than drawn as atoms
+    isotope: int = 0  # mass number, if the SMILES gives one
+
+    @property
+    def label(self) -> str:
+        """How to write the atom, such as "D" for deuterium or a raised 13 before C."""
+        if self.symbol == "H" and self.isotope in (2, 3):
+            return "DT"[self.isotope - 2]
+        raised = str(self.isotope or "").translate(str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹"))
+        return raised + self.symbol
 
 
 def bond_key(a: int, b: int) -> tuple[int, int]:
@@ -158,6 +168,7 @@ class State:
         for atom in subset:
             rd = Chem.Atom(self.atoms[atom].symbol)
             rd.SetFormalCharge(self.charges[atom])
+            rd.SetIsotope(self.atoms[atom].isotope)
             rd.SetNumExplicitHs(self.atoms[atom].hydrogens)
             rd.SetNumRadicalElectrons(len(self.singles_on(atom)))
             rd.SetNoImplicit(True)
@@ -335,20 +346,34 @@ _LIMITS = {"H": 2, "He": 2, "Li": 8, "Be": 8, "B": 8, "C": 8, "N": 8, "O": 8, "F
 
 def parse(smiles: list[str], show_h: list[str] | str | None = None) -> State:
     """Read reactant SMILES into a starting state."""
-    params = Chem.SmilesParserParams()
-    params.removeHs = False
-    for text in smiles:
-        if Chem.MolFromSmiles(text, params) is None:
+
+    def read(text: str) -> Chem.Mol:
+        params = Chem.SmilesParserParams()
+        params.removeHs = False
+        mol = Chem.MolFromSmiles(text, params)
+        if mol is None or not mol.GetNumAtoms():
             raise ChemistryError(f"Could not read the SMILES {text!r}.")
+        params.sanitize = False
+        written = Chem.MolFromSmiles(text, params)
+        if any(atom.GetIsAromatic() for atom in written.GetAtoms()):
+            Chem.Kekulize(mol, clearAromaticFlags=True)
+            return mol
+        # Keep double bonds where the author put them. RDKit would otherwise treat a ring
+        # written as C1=CC=CC=C1 as aromatic, and might put them back the other way round.
+        steps = Chem.SanitizeFlags
+        Chem.SanitizeMol(written, steps.SANITIZE_ALL ^ steps.SANITIZE_SETAROMATICITY)
+        Chem.AssignStereochemistry(written, cleanIt=True, force=True)
+        return written
+
     if not smiles:
         raise ChemistryError("Give at least one reactant as SMILES.")
-    combined = Chem.MolFromSmiles(".".join(smiles), params)
+    combined = reduce(Chem.CombineMols, [read(text) for text in smiles])
+    combined.UpdatePropertyCache(strict=False)
     if show_h:
         wanted = [show_h] if isinstance(show_h, str) else list(show_h)
         names = _names(combined)
         chosen = [_find(names, name) for name in wanted]
         combined = Chem.AddHs(combined, onlyOnAtoms=chosen)
-    Chem.Kekulize(combined, clearAromaticFlags=True)
 
     table = Chem.GetPeriodicTable()
     names = _names(combined)
@@ -363,7 +388,7 @@ def parse(smiles: list[str], show_h: list[str] | str | None = None) -> State:
             if bond.GetBondType() == Chem.BondType.DATIVE:
                 charge += 1 if bond.GetBeginAtomIdx() == i else -1
         unshared = table.GetNOuterElecs(rd.GetAtomicNum()) - charge - shared
-        atoms.append(Atom(symbol, names[i], hydrogens))
+        atoms.append(Atom(symbol, names[i], hydrogens, rd.GetIsotope()))
         charges.append(charge)
         for _ in range(max(unshared, 0) // 2):
             lone_pairs[len(lone_pairs) + len(singles)] = i
@@ -526,6 +551,7 @@ def apply_step(state: State, step: Step) -> tuple[State, Step]:
     after = replace(
         after, handed=_carry_handedness(state, after, done), sides=_carry_sides(state, after)
     )
+    _check_small_rings(after)
     options = _added_together(state, after, step)
     after = _choose_stereo(options, step.stereo, settled=after.handed.keys())
     if state.also and not after.also and after.handed:
@@ -600,8 +626,50 @@ def _carry_sides(before: State, after: State) -> dict[tuple[int, int], tuple[int
         high_b = _above(before.handed[b], a, gone_b, up=-1.0, facing=-1.0)
         near_a = next(n for n in after.neighbours(a) if n != b)
         near_b = next(n for n in after.neighbours(b) if n != a)
-        kept[key] = (near_a, near_b, ((near_a == high_a) == (near_b == high_b)) != syn)
+        together = ((near_a == high_a) == (near_b == high_b)) != syn
+        ring = ring_through(after, a, b)
+        if ring and len(ring) <= 5:
+            # Only a cis double bond fits in a small ring, so it needs no E or Z.
+            if together != ((near_a == ring[0]) == (near_b == ring[-1])):
+                raise ChemistryError(_wrong_side(after, gone_a, gone_b, syn))
+            continue
+        kept[key] = (near_a, near_b, together)
     return kept
+
+
+def _wrong_side(state: State, a: int, b: int, syn: bool) -> str:
+    one, two = state.atoms[a].name, state.atoms[b].name
+    if syn:
+        return (
+            f"{one} and {two} leave together here, so they must be on the same face of the ring. "
+            "In this molecule they are on opposite faces."
+        )
+    return (
+        f"{one} and {two} leave in one step here, so they must be on opposite faces of the ring. "
+        "In this molecule they are on the same face. Remove a different hydrogen, or draw it in "
+        "two steps if it really happens that way."
+    )
+
+
+def _check_small_rings(state: State) -> None:
+    """Refuse a three-membered ring fused trans onto another small ring, which cannot exist."""
+    for a, b in state.bonds:
+        if a not in state.handed or b not in state.handed:
+            continue
+        for tip in set(state.neighbours(a)) & set(state.neighbours(b)):
+            without = {key: order for key, order in state.bonds.items() if tip not in key}
+            ring = ring_through(replace(state, bonds=without), a, b)
+            if not ring or len(ring) > 5 or len(ring) < 2:
+                continue
+            high_a = _above(state.handed[a], b, tip, up=1.0, facing=1.0)
+            high_b = _above(state.handed[b], a, tip, up=1.0, facing=-1.0)
+            if (high_a == ring[0]) != (high_b == ring[-1]):
+                names = ", ".join(state.atoms[n].name for n in (a, b, tip))
+                raise ChemistryError(
+                    f"This step would close the small ring {names} across opposite faces of the "
+                    "ring it is part of, which is too strained to exist. Check which face the "
+                    "reacting groups are on."
+                )
 
 
 def _above(around: tuple[int, ...], partner: int, leaving: int, up: float, facing: float) -> int:
@@ -897,3 +965,12 @@ def _check(state: State) -> None:
                 f"This step makes a bond of order {order} between "
                 f"{state.atoms[a].name} and {state.atoms[b].name}."
             )
+    # Bromine with ten electrons fits the count above, but no molecule can be written for it.
+    try:
+        Chem.SanitizeMol(state.to_mol(), Chem.SanitizeFlags.SANITIZE_PROPERTIES)
+    except Chem.AtomValenceException as error:
+        name = state.atoms[error.cause.GetAtomIdx()].name
+        raise ChemistryError(
+            f"This step leaves {name} with bonds or electrons that it cannot have. Is an arrow "
+            "missing, or does one point at the wrong atom?"
+        ) from None

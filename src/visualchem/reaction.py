@@ -270,6 +270,7 @@ class Reaction:
                         {
                             "name": atom.name,
                             "symbol": atom.symbol,
+                            "isotope": atom.isotope,
                             "hydrogens": atom.hydrogens,
                             "charge": state.shown_charges[i],
                             "oxidation": state.oxidation().get(i),

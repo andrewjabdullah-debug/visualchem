@@ -177,6 +177,21 @@ print(rxn.oxidation_states)               # [{'Pd1': 0}, {'Pd1': 2}]
 - **Up to you:** whether the reaction really happens. The library follows your arrows and does not
   predict mechanisms.
 
+## How far to trust it
+
+You draw the arrows and visualchem works out what they lead to: the products, charges, electrons and
+stereochemistry. It checks that every step obeys the rules of bonding. It does not know whether the
+reaction would really happen, how fast, or which of two possible products wins.
+
+- `tests/catalogue.py` holds 86 textbook reactions with their known products. The tests compare
+  products, R/S and E/Z labels, and drawings for all of them.
+- A step that cannot happen is refused with the reason. Examples are a fifth bond to carbon, or an
+  E2 in a small ring when the hydrogen and the leaving group are on the same face.
+- Where the arrows do not decide the stereochemistry, the center is left without a wedge. Set it
+  with `set_stereo`.
+- Double bonds stay where you write them. Benzene written in lowercase, `c1ccccc1`, has its double
+  bonds placed for you, so write `C1=CC=CC=C1` when an arrow must start from a particular one.
+
 ## Not supported yet
 
 - Stereochemistry of electrocyclic reactions (conrotatory or disrotatory), Cope and Claisen
