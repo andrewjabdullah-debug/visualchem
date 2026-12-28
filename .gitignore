@@ -6,3 +6,4 @@ media/
 *.gif
 .venv/
 !docs/*.gif
+!docs/*.mp4
