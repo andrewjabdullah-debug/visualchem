@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "visualchem"
-version = "0.6.2"
+version = "0.7.0"
 description = "Animate organic reaction mechanisms with a few lines of Python, on top of Manim."
 readme = "README.md"
 license = "MIT"
