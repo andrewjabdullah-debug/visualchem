@@ -17,6 +17,7 @@ from .model import (
     State,
     Step,
     anticlockwise,
+    apply_step,
     bond_key,
     chain,
     closures,
@@ -298,11 +299,15 @@ def _ring_closures(
 ) -> list[tuple[int, int, list[int]]]:
     """(atom, atom, chain between them) for bonds that will join two ends of one molecule."""
     found = []
+    now = state
     for upcoming in [step, *later] if step else []:
-        for a, b in upcoming.new_bonds(state):
-            path = chain(state, upcoming, a, b)
-            if len(path) > 2:
+        for a, b in upcoming.new_bonds(now):
+            # By then the two ends may have come apart, as when an enzyme carries H+ away from
+            # one atom and later gives it to another. That closes no ring.
+            path = chain(now, upcoming, a, b)
+            if len(path) > 2 and all(bond_key(*ends) in state.bonds for ends in zip(path, path[1:])):
                 found.append((a, b, path))
+        now, _ = apply_step(now, upcoming)
     return found
 
 
@@ -494,7 +499,7 @@ def _flat(state: State, atoms: list[int], before: np.ndarray | None, path: list[
         flat = flat / np.mean(lengths)
     flat = flat - flat.mean(axis=0)
     if before is None:
-        return _straightened(mol, flat)
+        return _straightened(mol, _least_motion(mol, flat, None))
     old = before[atoms]
     centre = old.mean(axis=0)
     old = old - centre
@@ -520,8 +525,11 @@ def _aligned(flat: np.ndarray, old: np.ndarray) -> np.ndarray:
     return flat @ u @ vt
 
 
-def _least_motion(mol: Chem.Mol, flat: np.ndarray, old: np.ndarray) -> np.ndarray:
-    """Swap and flip branches while that brings the drawing nearer to ``old``."""
+def _least_motion(mol: Chem.Mol, flat: np.ndarray, old: np.ndarray | None) -> np.ndarray:
+    """Swap and flip branches while that brings the drawing nearer to ``old``.
+
+    It also moves branches that lie on top of each other apart. Without ``old``, that is all.
+    """
     near = [[n.GetIdx() for n in atom.GetNeighbors()] for atom in mol.GetAtoms()]
     joined = {(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()}
     loose = np.array(
@@ -563,9 +571,12 @@ def _least_motion(mol: Chem.Mol, flat: np.ndarray, old: np.ndarray) -> np.ndarra
         apart = np.linalg.norm(xy[:, None] - xy[None], axis=2)
         if loose.any() and apart[loose].min() < 0.6:
             return math.inf
+        crowded = 25 * float(np.sum(np.maximum(0.9 - apart[loose], 0.0) ** 2))
+        if old is None:
+            return crowded
         moved = _aligned(xy, old)
         over = sum(_turned_over(old[ring], moved[ring]) for ring in rings)
-        return float(np.sum((moved - old) ** 2)) + 8 * over
+        return float(np.sum((moved - old) ** 2)) + 8 * over + crowded
 
     best = cost(flat)
     for _ in range(10):

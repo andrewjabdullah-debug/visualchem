@@ -39,7 +39,7 @@ You need Python 3.11 or newer. LaTeX is not needed.
 
 To try it, save the Python code above as `my_reaction.py` and run `python my_reaction.py`. It saves
 `sn2.mp4` in the same folder. The [examples folder](https://github.com/andrewjabdullah-debug/visualchem/tree/main/examples)
-has the code for the animations at the top and 16 more reactions.
+has the code for the animations at the top and 17 more.
 
 If the install fails, see [Manim's install guide](https://docs.manim.community/en/stable/installation.html).
 
@@ -183,6 +183,19 @@ print(rxn.oxidation_states)               # [{'Pd1': 0}, {'Pd1': 2}]
 
 `examples/suzuki.py`, `heck.py`, `buchwald_hartwig.py` and `metathesis.py` show these.
 
+## Large molecules
+
+Write `*` for the part of a big molecule that only watches, and give it a short name:
+
+```python
+rxn = Reaction("*[O-]", "[H]CC(=O)S*", ligands={"*1": "Enz", "*2": "CoA"})
+```
+
+Without a name it is drawn as R. A reaction reads best with up to about five molecules on screen, so
+split a long pathway into one `Reaction` per enzyme. `examples/krebs_steps.py` has all eight steps
+of the Krebs cycle written this way, and `krebs_cycle.py` plays them in one Manim scene with a map of
+the cycle in between.
+
 ## What is chemistry and what is illustration
 
 - **Checked:** charge and electrons are conserved, and a step that gives an atom too many
@@ -216,7 +229,8 @@ reaction would really happen, how fast, or which of two possible products wins.
 - Chair cyclohexanes, Newman projections and Fischer projections.
 - Single-electron transfer from a metal or a lone pair, as in the Birch reduction.
 - Alkenes or rings bound side-on to a metal (pi complexes), and the shapes of metal complexes.
-- Catalytic cycles drawn as a circle. The steps play one after another.
+- Catalytic cycles drawn as a circle. The steps play one after another. `examples/krebs_cycle.py`
+  shows how to draw a circle yourself with Manim.
 - Energy diagrams, reagents over an arrow, and 3D.
 
 ## Development

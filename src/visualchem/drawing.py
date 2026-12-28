@@ -33,7 +33,7 @@ from manim import (
 
 from . import layout
 from .layout import angle_of, gap, most_open, unit
-from .model import Arrow, State, Step, bond_key, is_metal
+from .model import Arrow, State, Step, bond_key, is_metal, ring_through
 
 
 @dataclass(frozen=True)
@@ -208,8 +208,16 @@ class Mechanism:
         if show_oxidation:
             for labels, state in zip(self.stereo, self.states):
                 labels |= {(m,): _roman(value) for m, value in state.oxidation().items()}
+        named = {
+            i: reaction.ligands.get(atom.name, "") for i, atom in enumerate(self.states[0].atoms)
+        }
+        # A "*" stands for a group that is not drawn, and its short name takes its place.
+        self.symbols = {
+            i: (named[i] or "R") if atom.symbol == "*" else atom.label
+            for i, atom in enumerate(self.states[0].atoms)
+        }
         self.beside = {
-            i: _ligand_text(reaction.ligands.get(atom.name, ""), atom.hydrogens)
+            i: None if atom.symbol == "*" else _ligand_text(named[i], atom.hydrogens)
             for i, atom in enumerate(self.states[0].atoms)
         }
         self.metals = {i for i, a in enumerate(self.states[0].atoms) if is_metal(a.symbol)}
@@ -243,8 +251,10 @@ class Mechanism:
             if self.carbons == "ends" and len(symbols) - symbols.count("H") <= 1:
                 return True
             # A carbon joined to no other carbon, as in CH3Br, would be hard to recognise.
+            # In a ring, as in imidazole, a bare corner is clear enough.
             if self.carbons == "lines" and "C" not in symbols:
-                return True
+                if not any(ring_through(state, atom, n) for n in state.neighbours(atom)):
+                    return True
         return False
 
     def _settle_pairs(self) -> None:
@@ -397,6 +407,16 @@ class Mechanism:
 
     # Bonds
 
+    def _clearance(self, atom: int, way: np.ndarray) -> float:
+        """How far from an atom its bond along ``way`` has to stop."""
+        if atom not in self.labelled:
+            return 0.0
+        if self.states[0].atoms[atom].symbol != "*" or len(self.symbols[atom]) == 1:
+            return LABEL
+        written = self._text(self.symbols[atom], CAP * self.scale, self.theme.ink)
+        half = np.array([written.width, written.height]) / (2 * self.scale)
+        return float(min(half / np.maximum(np.abs(way), 1e-6))) + 0.1
+
     def _bond(
         self,
         a: int,
@@ -417,8 +437,8 @@ class Mechanism:
             return group
         way = (pb - pa) / length
         normal = np.array([-way[1], way[0]])
-        cut_a = LABEL if a in self.labelled else 0.0
-        cut_b = LABEL if b in self.labelled else 0.0
+        cut_a = self._clearance(a, way)
+        cut_b = self._clearance(b, way)
         if cut_a + cut_b >= length - 0.05:
             return group
         start, end = pa + way * cut_a, pb - way * cut_b
@@ -525,7 +545,7 @@ class Mechanism:
             if i not in self.labelled:
                 continue
             color = self._color(atom.symbol)
-            letter = self._text(atom.label, CAP * self.scale, color)
+            letter = self._text(self.symbols[i], CAP * self.scale, color)
             group.add(letter.move_to(self._at(where[i])))
             if self.beside[i]:
                 a, b = old.h_side[i], new.h_side[i]
