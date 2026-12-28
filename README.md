@@ -10,7 +10,7 @@ This is designed for educators to demonstrate organic chemistry reactions easily
 </p>
 
 ```
-pip install https://github.com/andrewjabdullah-debug/visualchem/archive/main.zip
+pip install visualchem
 ```
 
 ```python
