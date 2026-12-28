@@ -7,7 +7,10 @@ This is designed for educators to demonstrate organic chemistry reactions easily
   <img src="https://raw.githubusercontent.com/andrewjabdullah-debug/visualchem/main/docs/sn2_inversion.gif" width="49%" alt="SN2: hydroxide attacks 2-bromobutane, bromide leaves, and the stereocenter changes from S to R">
   <img src="https://raw.githubusercontent.com/andrewjabdullah-debug/visualchem/main/docs/diels_alder.gif" width="49%" alt="Diels-Alder: cyclopentadiene and maleic anhydride join into a bridged ring, endo">
   <img src="https://raw.githubusercontent.com/andrewjabdullah-debug/visualchem/main/docs/suzuki.gif" width="99%" alt="Suzuki coupling: palladium joins two benzene rings in three steps">
+  <a href="https://github.com/andrewjabdullah-debug/visualchem/blob/main/docs/krebs_cycle.mp4"><img src="https://raw.githubusercontent.com/andrewjabdullah-debug/visualchem/main/docs/krebs_cycle.gif" width="99%" alt="The last step of the Krebs cycle: malate is oxidized to oxaloacetate, shown between two views of the whole cycle"></a>
 </p>
+
+The last clip is one step of the Krebs cycle. [Watch all eight](https://github.com/andrewjabdullah-debug/visualchem/blob/main/docs/krebs_cycle.mp4) (3 minutes).
 
 ```
 pip install visualchem
@@ -39,7 +42,7 @@ You need Python 3.11 or newer. LaTeX is not needed.
 
 To try it, save the Python code above as `my_reaction.py` and run `python my_reaction.py`. It saves
 `sn2.mp4` in the same folder. The [examples folder](https://github.com/andrewjabdullah-debug/visualchem/tree/main/examples)
-has the code for the animations at the top and 17 more.
+has the code for the animations at the top and 16 more reactions.
 
 If the install fails, see [Manim's install guide](https://docs.manim.community/en/stable/installation.html).
 
