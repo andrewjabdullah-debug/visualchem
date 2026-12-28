@@ -41,6 +41,7 @@ class Reaction:
         show_h:    carbons (or other atoms) whose hydrogens are drawn out, such as "C1".
         result:    caption for the end of the animation.
         ligands:   short names to write beside a metal, such as {"Pd1": "L2"}. They only watch.
+                   A "*" in the SMILES is drawn as its name here, such as {"*1": "CoA"}, or as R.
         """
         self.reactants = list(reactants)
         self.title = title
